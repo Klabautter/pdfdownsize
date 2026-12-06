@@ -295,6 +295,13 @@ int pdfcore_minify_content_streams_cancellable(
     int *streamsMinified,
     long long *bytesSavedEstimate);
 
+/* Exact translated filled-contour factoring; 0 calls means unchanged.
+ * Conservative subset: single, unshared page streams; no stroked paths,
+ * patterns, unsafe ExtGState, knockout groups or inline images. Bounded exact
+ * decimal arithmetic, document-size gate (modern Flate-9 writer). */
+int pdfcore_factor_repeated_vector_contours(pdfcore_document_t *doc, int *calls);
+
+
 /// Wie `pdfcore_minify_content_streams_cancellable`, zusätzlich mit
 /// CTM-skalenbewusster Pfad-Koordinaten-Quantisierung (`quantize_vectors != 0`,
 /// NUR für Smart/Klein – Qualität ruft stets mit `quantize_vectors = 0` auf):
@@ -305,6 +312,7 @@ int pdfcore_minify_content_streams_cancellable(
 ///     `DP`), Clip-Pfade (`W`/`W*`), gemischte Zustands-Pfade und Farb-/
 ///     Zustandsoperatoren bleiben exakt unberührt.
 ///   - Striktes Never-Grow pro Stream auf komprimierten Bytes.
+
 int pdfcore_minify_content_streams_v2(
     pdfcore_document_t *doc,
     int writer_takes_encoded,

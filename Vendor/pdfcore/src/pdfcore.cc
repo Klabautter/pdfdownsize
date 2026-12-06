@@ -17196,3 +17196,329 @@ int pdfcore_convert_type1_fonts(pdfcore_document_t *doc,
                                                nullptr, bytesSavedEstimate);
     PDFCORE_GUARD_END(-1)
 }
+
+// Stage 3: exact translated filled-contour groups. No font synthesis, no
+// coordinate quantization, no traversal/reconstruction of the document tree.
+namespace {
+constexpr int64_t pfgScale = 1000000000LL;
+// Bounded decimal arithmetic: reject rather than round more than nine places.
+// |coordinate| <= 10^6 also bounds all differences away from int64 overflow.
+bool pfgNumber(std::string const& s, int64_t& value)
+{
+    size_t i = 0; bool neg = false, digit = false;
+    if (s.empty()) return false;
+    if (s[i] == '-' || s[i] == '+') { neg = s[i++] == '-'; }
+    int64_t whole = 0, frac = 0, scale = pfgScale;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+        digit = true; whole = whole * 10 + (s[i++] - '0');
+        if (whole > 1000000) return false;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+            digit = true;
+            if (scale == 1) { if (s[i++] != '0') return false; continue; }
+            scale /= 10; frac += (s[i++] - '0') * scale;
+        }
+    }
+    if (!digit || i != s.size() || (whole == 1000000 && frac)) return false;
+    value = (whole * pfgScale + frac) * (neg ? -1 : 1); return true;
+}
+std::string pfgDecimal(int64_t v)
+{
+    if (!v) return "0";
+    bool neg = v < 0; if (neg) v = -v;
+    std::string s = (neg ? "-" : "") + std::to_string(v / pfgScale);
+    if (v % pfgScale) {
+        std::string f = std::to_string(pfgScale + v % pfgScale).substr(1);
+        while (f.back() == '0') f.pop_back();
+        s += "." + f;
+    }
+    return s;
+}
+struct PfgCommand { std::string op; std::vector<int64_t> xy; };
+struct PfgBox {
+    int64_t x0 = INT64_MAX, y0 = INT64_MAX, x1 = INT64_MIN, y1 = INT64_MIN;
+    void add(int64_t x, int64_t y) {
+        x0 = std::min(x0, x); x1 = std::max(x1, x);
+        y0 = std::min(y0, y); y1 = std::max(y1, y);
+    }
+    bool touches(PfgBox const& b) const {
+        return x0 <= b.x1 && b.x0 <= x1 && y0 <= b.y1 && b.y0 <= y1;
+    }
+};
+struct PfgPart { std::string key, original; int64_t x, y; PfgBox box; };
+struct PfgBlock { size_t begin, end; std::vector<PfgPart> parts; };
+struct PfgShape { size_t count = 0; PfgBox box; std::string name; QPDFObjectHandle form = QPDFObjectHandle::newNull(); };
+struct PfgPage {
+    QPDFObjectHandle page, stream, resources;
+    std::vector<MinToken> tokens;
+    std::vector<PfgBlock> blocks;
+};
+std::string pfgEmit(std::vector<PfgCommand> const& commands, int64_t x, int64_t y,
+                    std::string const& paint)
+{
+    std::string s;
+    for (auto const& c : commands) {
+        for (size_t j = 0; j < c.xy.size(); ++j) {
+            s += pfgDecimal(c.xy[j] - ((j % 2) ? y : x)); s += ' ';
+        }
+        s += c.op; s += '\n';
+    }
+    return s + paint + '\n';
+}
+bool pfgGroups(std::vector<PfgCommand> const& path, std::string const& paint,
+               std::vector<PfgPart>& parts)
+{
+    std::vector<std::vector<PfgCommand>> contours;
+    std::vector<PfgBox> boxes;
+    for (auto const& c : path) {
+        if (c.op == "m") { contours.emplace_back(); boxes.emplace_back(); }
+        if (contours.empty() || contours.size() > 512) return false;
+        contours.back().push_back(c);
+        for (size_t i = 0; i < c.xy.size(); i += 2) boxes.back().add(c.xy[i], c.xy[i+1]);
+    }
+    std::vector<size_t> parent(contours.size());
+    for (size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+    auto root = [&](size_t i) { while (parent[i] != i) i = parent[i]; return i; };
+    for (size_t i = 0; i < boxes.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (boxes[i].touches(boxes[j])) parent[root(i)] = root(j);
+    std::map<size_t, std::vector<PfgCommand>> groups;
+    for (size_t i = 0; i < contours.size(); ++i) {
+        auto& dst = groups[root(i)]; dst.insert(dst.end(), contours[i].begin(), contours[i].end());
+    }
+    for (auto const& g : groups) {
+        auto const& c = g.second;
+        int64_t x = c.front().xy[0], y = c.front().xy[1]; PfgBox box;
+        for (auto const& t : c)
+            for (size_t j = 0; j < t.xy.size(); j += 2) box.add(t.xy[j]-x, t.xy[j+1]-y);
+        // Degenerate BBoxes clip unpredictably across renderers.
+        if (box.x0 == box.x1 || box.y0 == box.y1) return false;
+        parts.push_back({pfgEmit(c,x,y,paint), pfgEmit(c,0,0,paint), x,y,box});
+    }
+    return !parts.empty();
+}
+bool pfgSafeGS(QPDFObjectHandle res, std::string const& name)
+{
+    auto states = res.getKey("/ExtGState");
+    if (!states.isDictionary()) return false;
+    auto gs = states.getKey(name);
+    if (!gs.isDictionary()) return false;
+    for (auto const& k : gs.getKeys()) {
+        auto v = gs.getKey(k);
+        if (k == "/Type") continue;
+        if (k == "/BM" && v.isName() && v.getName() == "/Normal") continue;
+        if (k == "/SMask" && v.isName() && v.getName() == "/None") continue;
+        int64_t alpha;
+        if ((k == "/ca" || k == "/CA") && v.isNumber()
+            && pfgNumber(v.unparse(),alpha) && alpha == pfgScale) continue;
+        // Line state is inherited but these Forms never stroke.
+        if (k == "/LW" || k == "/LC" || k == "/LJ" || k == "/ML" || k == "/D") continue;
+        return false;
+    }
+    return true;
+}
+bool pfgParse(PfgPage& p)
+{
+    bool safe = true, text = false, pathBad = false; int marked = 0;
+    std::vector<bool> stack; std::vector<PfgCommand> path;
+    size_t start = 0, pathStart = 0;
+    for (size_t i = 0; i < p.tokens.size(); ++i) {
+        auto const& t = p.tokens[i];
+        if (t.type != MinTok::Op && t.type != MinTok::Inline) continue;
+        auto const& op = t.text;
+        static std::set<std::string> const allowed = {
+            "q","Q","cm","w","J","j","M","d","ri","i","gs",
+            "m","l","c","v","y","h","re","S","s","f","F","f*","B","B*","b","b*","n","W","W*",
+            "BT","ET","Tc","Tw","Tz","TL","Tf","Tr","Ts","Td","TD","Tm","T*","Tj","TJ","'","\"",
+            "CS","cs","SC","SCN","sc","scn","G","g","RG","rg","K","k","sh","Do",
+            "MP","DP","BMC","BDC","EMC"
+        };
+        if (t.type != MinTok::Op || !allowed.count(op)) return false;
+        int n = minPathOpArity(op);
+        if (n >= 0 && op != "re") {
+            if (path.empty()) pathStart = start;
+            PfgCommand c{op,{}};
+            for (size_t j = start; j < i; ++j) {
+                if (p.tokens[j].type == MinTok::Comment) continue;
+                int64_t v;
+                if (p.tokens[j].type != MinTok::Num || !pfgNumber(p.tokens[j].text,v)) { pathBad = true; break; }
+                c.xy.push_back(v);
+            }
+            if (static_cast<int>(c.xy.size()) != n) pathBad = true;
+            if (path.empty() && op != "m") pathBad = true;
+            path.push_back(std::move(c));
+        } else {
+            if (!path.empty()) {
+                if (!pathBad && safe && !text && minIsFillOnlyPaintOp(op) && start == i) {
+                    PfgBlock b{pathStart,i+1,{}};
+                    if (pfgGroups(path,op,b.parts)) p.blocks.push_back(std::move(b));
+                }
+                // Mixed construction/state/clip paths must stay wholly intact.
+                path.clear(); pathBad = !minIsPaintOp(op);
+            } else if (minIsPaintOp(op)) pathBad = false;
+            if (op == "re") pathBad = true;
+            if (op == "q") { if (stack.size() >= 1024) return false; stack.push_back(safe); }
+            else if (op == "Q") { if (stack.empty()) return false; safe = stack.back(); stack.pop_back(); }
+            else if (op == "BT") { if (text) return false; text = true; }
+            else if (op == "ET") { if (!text) return false; text = false; }
+            else if (op == "BDC" || op == "BMC") ++marked;
+            else if (op == "EMC") { if (--marked < 0) return false; }
+            else if (op == "gs") {
+                safe = safe && i == start+1 && p.tokens[start].type == MinTok::Name
+                    && pfgSafeGS(p.resources,p.tokens[start].text);
+            } else if (op == "cs" || op == "scn" || op == "sc") {
+                // Custom/pattern color spaces can depend on the caller's Resources.
+                safe = false;
+            } else if (op == "g" || op == "rg" || op == "k") {
+                // Do not re-enable a scope poisoned by unsafe gs.
+            } else if (t.type == MinTok::Inline || op == "BX" || op == "EX") return false;
+        }
+        start = i+1;
+    }
+    return stack.empty() && !text && marked == 0 && path.empty();
+}
+// Count a real writer output without retaining a second document-sized buffer.
+class PfgCounter : public Pipeline {
+public:
+    size_t size = 0;
+    PfgCounter() : Pipeline("contour-size", nullptr) {}
+    void write(unsigned char const*, size_t n) override { size += n; }
+    void finish() override {}
+};
+size_t pfgWrittenSize(QPDF& q)
+{
+    StructureWriterScope structureScope(!Pl_Flate::zopfli_enabled()
+        && structurePackingWorthwhile(q.getObjectCount(),q.getRoot().getKey("/StructTreeRoot").isDictionary()));
+    PfgCounter counter; QPDFWriter w(q);
+    w.setOutputPipeline(&counter); w.setObjectStreamMode(qpdf_o_generate);
+    w.setRecompressFlate(true); w.write(); return counter.size;
+}
+}
+
+int pdfcore_factor_repeated_vector_contours(pdfcore_document_t* doc, int* calls)
+{
+    PDFCORE_GUARD_BEGIN
+    if (!doc) return PDFCORE_ERR_OPEN;
+    if (calls) *calls = 0;
+    if (doc->qpdf.isEncrypted()) return PDFCORE_OK;
+    auto pages = QPDFPageDocumentHelper(doc->qpdf).getAllPages();
+    std::map<QPDFObjGen,int> uses;
+    for (auto& pg : pages) {
+        auto s = pg.getObjectHandle().getKey("/Contents");
+        if (s.isStream()) ++uses[s.getObjGen()];
+        else if (s.isArray()) for (auto v : s.getArrayAsVector()) if (v.isStream()) ++uses[v.getObjGen()];
+    }
+    std::vector<PfgPage> targets; std::map<std::string,PfgShape> shapes;
+    std::set<std::string> names; size_t decodedTotal = 0;
+    for (auto& pg : pages) {
+        auto page = pg.getObjectHandle(); auto s = page.getKey("/Contents");
+        // Arrays may carry state/path continuations; shared streams may also be
+        // invoked with another resource environment. Neither is rewritten.
+        if (!s.isStream() || uses[s.getObjGen()] != 1) continue;
+        auto group = page.getKey("/Group");
+        auto knockout = group.isDictionary() ? group.getKey("/K") : QPDFObjectHandle::newNull();
+        if (knockout.isBool() && knockout.getBoolValue()) continue;
+        auto sd = s.getDict();
+        if ((!sd.getKey("/Filter").isNull() && !filter_is_flate_only(sd)) || sd.hasKey("/DecodeParms")) continue;
+        std::string decoded;
+        try {
+            Pl_Buffer collector("contour-decode");
+            Pl_Limit limit("contour-cap", &collector, 16u<<20);
+            if (!s.pipeStreamData(&limit,nullptr,0,qpdf_dl_generalized,true,false)) continue;
+            std::unique_ptr<Buffer> bytes(collector.getBuffer());
+            if (!bytes) continue;
+            decoded.assign(reinterpret_cast<char const*>(bytes->getBuffer()),bytes->getSize());
+        } catch (...) { continue; }
+        decodedTotal += decoded.size();
+        if (decodedTotal > (128u<<20)) return PDFCORE_OK;
+        if (decoded.size() > (16u<<20) || (std::count(decoded.begin(),decoded.end(),'c') < 24
+            && std::count(decoded.begin(),decoded.end(),'f') < 12
+            && std::count(decoded.begin(),decoded.end(),'F') < 12)) continue;
+        PfgPage p{page,s,font5_inherited_resources(page),{}, {}};
+        if (!p.resources.isDictionary()) continue;
+        auto xo = p.resources.getKey("/XObject");
+        if (xo.isDictionary()) for (auto const& k : xo.getKeys()) names.insert(k);
+        MinParser parser(decoded);
+        if (!parser.parseTokens(p.tokens,0) || !pfgParse(p) || p.blocks.empty()) continue;
+        for (auto const& b : p.blocks) for (auto const& part : b.parts) {
+            auto& shape = shapes[part.key]; ++shape.count; shape.box = part.box;
+        }
+        targets.push_back(std::move(p));
+    }
+    size_t number = 0, winners = 0;
+    for (auto& kv : shapes) {
+        auto& shape = kv.second; std::string packed;
+        if (shape.count < 3 || kv.first.size() < 70 || !minZlibCompress9(kv.first,packed)
+            || shape.count * (kv.first.size() > 64 ? kv.first.size()-64 : 0) <= packed.size()+256) continue;
+        do { shape.name = "/PFG" + std::to_string(number++); } while (names.count(shape.name));
+        names.insert(shape.name); ++winners;
+    }
+    if (!winners) return PDFCORE_OK;
+    // Roll back both content and page-local Resources on ALL failure paths.
+    struct Undo {
+        QPDFObjectHandle page, stream, resources, filter, parms;
+        bool hadResources; std::string raw;
+    };
+    std::vector<Undo> undo;
+    auto restore = [&] {
+        for (auto& u : undo) {
+            u.stream.replaceStreamData(u.raw,u.filter,u.parms);
+            if (u.hadResources) u.page.replaceKey("/Resources",u.resources);
+            else u.page.removeKey("/Resources");
+        }
+    };
+    FlateLevelScope level(9);
+    size_t before = pfgWrittenSize(doc->qpdf); int totalCalls = 0;
+    try {
+        for (auto& p : targets) {
+            auto res = p.resources.shallowCopy(); auto xo = res.getKey("/XObject");
+            xo = xo.isDictionary() ? xo.shallowCopy() : QPDFObjectHandle::newDictionary();
+            std::string output; size_t pos = 0; int pageCalls = 0;
+            auto emit = [&](size_t a, size_t b) {
+                for (size_t j = a; j < b; ++j) { output += p.tokens[j].text; output += '\n'; }
+            };
+            for (auto const& block : p.blocks) {
+                bool change = false;
+                for (auto const& part : block.parts) if (!shapes[part.key].name.empty()) change = true;
+                if (!change) continue;
+                emit(pos,block.begin);
+                for (auto const& part : block.parts) {
+                    auto& shape = shapes[part.key];
+                    if (shape.name.empty()) { output += part.original; continue; }
+                    if (!shape.form.isStream()) {
+                        shape.form = QPDFObjectHandle::newStream(&doc->qpdf,part.key);
+                        auto d = shape.form.getDict();
+                        d.replaceKey("/Type",QPDFObjectHandle::newName("/XObject"));
+                        d.replaceKey("/Subtype",QPDFObjectHandle::newName("/Form"));
+                        d.replaceKey("/Resources",QPDFObjectHandle::newDictionary());
+                        auto b = shape.box;
+                        d.replaceKey("/BBox",QPDFObjectHandle::parse("["+pfgDecimal(b.x0)+" "+pfgDecimal(b.y0)+" "+pfgDecimal(b.x1)+" "+pfgDecimal(b.y1)+"]"));
+                    }
+                    xo.replaceKey(shape.name,shape.form);
+                    output += "q 1 0 0 1 "+pfgDecimal(part.x)+" "+pfgDecimal(part.y)+" cm "+shape.name+" Do Q\n";
+                    ++pageCalls;
+                }
+                pos = block.end;
+            }
+            if (!pageCalls) continue;
+            emit(pos,p.tokens.size());
+            auto d = p.stream.getDict(); auto raw = p.stream.getRawStreamData();
+            undo.push_back({p.page,p.stream,p.page.getKey("/Resources"),d.getKey("/Filter"),d.getKey("/DecodeParms"),p.page.hasKey("/Resources"),
+                std::string(reinterpret_cast<char const*>(raw->getBuffer()),raw->getSize())});
+            // The preceding minifier may have set filterOnWrite(false).
+            // Supply encoded Flate bytes ourselves; do not rely on the writer
+            // to compress a replacement of such an already-packed stream.
+            std::string packed;
+            if (!minZlibCompress9(output,packed)) throw std::runtime_error("contour Flate failed");
+            p.stream.replaceStreamData(packed,QPDFObjectHandle::newName("/FlateDecode"),QPDFObjectHandle::newNull());
+            res.replaceKey("/XObject",xo); p.page.replaceKey("/Resources",res);
+            totalCalls += pageCalls;
+        }
+        if (!totalCalls || pfgWrittenSize(doc->qpdf) >= before) { restore(); return PDFCORE_OK; }
+    } catch (...) { restore(); throw; }
+    if (calls) *calls = totalCalls;
+    return PDFCORE_OK;
+    PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
+}

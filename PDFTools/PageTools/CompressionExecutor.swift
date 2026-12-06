@@ -639,6 +639,19 @@ enum CompressionExecutor {
                 qpdfPath: Compressor.findQPDF())
         }
 
+        // Stage 3: AFTER minify and metadata, immediately before the final
+        // writer. The size gate measures the exact same writer configuration.
+        // Qualität never calls the pass; legacy/linearized writers also skip.
+        if plan.traceVersion >= 2 && (plan.goal == .balanced || plan.goal == .smallest)
+            && singleWrite && plan.compatibilityPolicy != .maximum
+            && plan.linearizationPolicy == .none {
+            _ = try StageTimer.run(stageTimer, .resourceGCMs) {
+                try pass("contour-factor", fallback: 0) {
+                    try activeDocument.factorRepeatedVectorContours()
+                }
+            }
+        }
+
         try StageTimer.run(stageTimer, .writeMs) {
             if singleWrite {
                 // Phase V2-9 (§15.6) – EIN Write: die Writer-Optionen tragen

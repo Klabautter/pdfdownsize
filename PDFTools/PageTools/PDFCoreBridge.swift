@@ -1985,6 +1985,17 @@ extension PDFCoreDocument {
         return Int(removed)
     }
 
+    /// Exact translation only. The caller excludes Qualität.
+    @discardableResult
+    func factorRepeatedVectorContours() throws -> Int {
+        gate.lock(); defer { gate.unlock() }
+        var calls: Int32 = 0
+        guard pdfcore_factor_repeated_vector_contours(handle, &calls) == PDFCORE_OK.rawValue else {
+            throw PDFCoreError.internalError
+        }
+        return Int(calls)
+    }
+
     /// Content-Streams kompaktieren (Seiten-/Contents + Form-XObjects):
     /// Whitespace-Minimum, wertexakte Zahlen, leere `q Q`-Paare. Verlustfrei
     /// per Whitelist im C-Kern; ohne Vorteil oder Fehlform bleibt der Stream
