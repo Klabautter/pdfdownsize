@@ -4671,6 +4671,14 @@ int replace_image_stream(pdfcore_document_t *doc,
     return PDFCORE_OK;
 }
 
+/// Prüft eine Laufzeit-Umgebungsvariable zum Abschalten einzelner
+/// Verlustfrei-Hebel im Messbuild (Standard: aktiv).
+bool lever_disabled(char const* envName)
+{
+    char const* v = std::getenv(envName);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 } // namespace
 
 int pdfcore_fit_soft_masks(pdfcore_document_t *doc, int *fitted)
@@ -6914,14 +6922,38 @@ std::string dedup_sha256(unsigned char const* data, size_t len)
 /// Funktionsströme (Typ 0/2/3/4) tragen zwar teils /Range, scheitern aber an
 /// ihren übrigen nicht whitelisted Schlüsseln (/Domain, /C0 …) und bleiben
 /// damit weiterhin konservativ getrennt.
-bool dedup_is_compare_key(std::string const& key)
+///
+/// L2: Zusätzlich whitelisted werden /FormType, /Matrix, /Group (Form-/AP-
+/// XObjects wie Kontrollkästchen-Appearances), /Length1..3 (Font-Ströme),
+/// /ImageMask, /SMaskInData, /Metadata, /OC (Bilder/Metadaten).
+/// /StructParent und /StructParents bleiben bewusst AUSGESCHLOSSEN (Tag-Index).
+static char const* const kDedupCompareKeysBase[] = {
+    "/Type", "/Subtype", "/Width", "/Height", "/BitsPerComponent",
+    "/ColorSpace", "/SMask", "/Mask", "/Decode", "/Intent",
+    "/Interpolate", "/Name", "/BBox", "/Resources",
+    "/N", "/Range", "/Alternate"
+};
+
+static char const* const kDedupCompareKeysL2[] = {
+    "/Type", "/Subtype", "/Width", "/Height", "/BitsPerComponent",
+    "/ColorSpace", "/SMask", "/Mask", "/ImageMask", "/SMaskInData",
+    "/Decode", "/Intent", "/Interpolate",
+    "/Name", "/BBox", "/Matrix", "/FormType", "/Resources", "/Group",
+    "/N", "/Range", "/Alternate",
+    "/Length1", "/Length2", "/Length3",
+    "/Metadata", "/OC"
+};
+
+bool dedup_is_compare_key(std::string const& key, bool l2Enabled = true)
 {
-    static std::set<std::string> const keys = {
-        "/Type", "/Subtype", "/Width", "/Height", "/BitsPerComponent",
-        "/ColorSpace", "/SMask", "/Mask", "/Decode", "/Intent",
-        "/Interpolate", "/Name", "/BBox", "/Resources",
-        "/N", "/Range", "/Alternate" };
-    return keys.count(key) != 0;
+    if (l2Enabled) {
+        static std::set<std::string> const keys(
+            std::begin(kDedupCompareKeysL2), std::end(kDedupCompareKeysL2));
+        return keys.count(key) != 0;
+    }
+    static std::set<std::string> const baseKeys(
+        std::begin(kDedupCompareKeysBase), std::end(kDedupCompareKeysBase));
+    return baseKeys.count(key) != 0;
 }
 
 /// Vom Vergleich ausgenommene Schlüssel: /Length führt der Writer neu,
@@ -6935,24 +6967,29 @@ bool dedup_is_ignored_key(std::string const& key)
 
 /// Kanonische Serialisierung für Objektvergleiche.
 ///
-/// Bewusst eigene Umsetzung statt unparse(): Indirekte Referenzen werden bei
-/// ihrer Objektnummer belassen – zwei Werte, die auf verschiedene (auch
-/// inhaltsgleiche) Objekte zeigen, gelten als verschieden. Die Rekursion
-/// läuft nur über direkte Container; Zyklen laufen in PDF über Referenzen und
-/// werden hier nie aufgelöst. Längenpräfixe halten die Form eindeutig.
+/// Bewusst eigene Umsetzung statt unparse(): Indirekte Container/Stream-
+/// Referenzen werden bei ihrer Objektnummer belassen – zwei Werte, die auf
+/// verschiedene (noch nicht zusammengeführte) Container zeigen, gelten im
+/// aktuellen Durchlauf als verschieden (der Fixpunkt-Lauf führt erst Kinder,
+/// dann Eltern zusammen). Indirekte Skalare (Integer, Real, Bool, Name wie
+/// /Length1 1301 0 R) tragen in PDF reine Wertsemantik und werden unter L2
+/// direkt aufgelöst.
 ///
 /// `topLevel` markiert das zu vergleichende Objekt selbst: Objekte aus
 /// getAllObjects() sind stets indirekt, dürfen aber inhaltlich zerlegt
 /// werden – nur NESTED Referenzen bleiben bei ihrer Nummer.
 bool dedup_canonical(QPDFObjectHandle const& value, int depth, std::string& out,
-                     bool topLevel = false)
+                     bool topLevel = false, bool l2Enabled = true)
 {
     if (depth > 32) { return false; }
     if (value.isNull()) { out += "N"; return true; }
     if (!topLevel && value.isIndirect()) {
-        out += "R" + std::to_string(value.getObjectID())
-             + ":" + std::to_string(value.getGeneration()) + ";";
-        return true;
+        if (!l2Enabled || (!value.isInteger() && !value.isReal()
+                           && !value.isBool() && !value.isName())) {
+            out += "R" + std::to_string(value.getObjectID())
+                 + ":" + std::to_string(value.getGeneration()) + ";";
+            return true;
+        }
     }
     if (value.isBool()) { out += value.getBoolValue() ? "B1;" : "B0;"; return true; }
     if (value.isInteger()) {
@@ -6978,7 +7015,7 @@ bool dedup_canonical(QPDFObjectHandle const& value, int depth, std::string& out,
         out += "D{";
         for (auto const& key : keys) {
             out += key;
-            if (!dedup_canonical(value.getKey(key), depth + 1, out)) {
+            if (!dedup_canonical(value.getKey(key), depth + 1, out, false, l2Enabled)) {
                 return false;
             }
         }
@@ -6989,13 +7026,32 @@ bool dedup_canonical(QPDFObjectHandle const& value, int depth, std::string& out,
         std::vector<QPDFObjectHandle> const items = value.getArrayAsVector();
         out += "A[";
         for (auto const& item : items) {
-            if (!dedup_canonical(item, depth + 1, out)) { return false; }
+            if (!dedup_canonical(item, depth + 1, out, false, l2Enabled)) { return false; }
         }
         out += "]";
         return true;
     }
     // Unbekannter Typ – nicht sicher vergleichbar.
     return false;
+}
+
+/// Numerische Normalisierung für /BBox und /Matrix: [0 0 8 8] und
+/// [0.0 0.0 8.0 8.0] liefern denselben kanonischen Schlüssel.
+bool dedup_canonical_num_array(QPDFObjectHandle const& value, std::string& out)
+{
+    if (!value.isArray()) { return false; }
+    std::vector<QPDFObjectHandle> const items = value.getArrayAsVector();
+    out += "NA[";
+    char buf[64];
+    for (auto const& item : items) {
+        if (!item.isNumber()) { return false; }
+        double d = item.getNumericValue();
+        if (d == 0.0) { d = 0.0; }   // -0.0 == +0.0
+        std::snprintf(buf, sizeof(buf), "%.17g;", d);
+        out += buf;
+    }
+    out += "]";
+    return true;
 }
 
 /// Enthält /DecodeParms (oder /DP) eine /JBIG2Globals-Referenz? Globals
@@ -7021,32 +7077,47 @@ bool dedup_has_jbig2_globals(QPDFObjectHandle const& dict)
 /// fester Reihenfolge. Liefert false, wenn ein Schlüssel außerhalb von
 /// Whitelist und den ausgenommenen Einträgen vorkommt – dann ist das Dict
 /// nicht sicher vergleichbar.
-bool dedup_stream_dict_part(QPDFObjectHandle const& dict, std::string& out)
+bool dedup_stream_dict_part(QPDFObjectHandle const& dict, std::string& out,
+                            bool l2Enabled = true)
 {
-    for (auto const& key : dict.getKeys()) {
-        if (!dedup_is_compare_key(key) && !dedup_is_ignored_key(key)) {
+    std::set<std::string> const presentKeys = dict.getKeys();
+    for (auto const& key : presentKeys) {
+        if (!dedup_is_compare_key(key, l2Enabled) && !dedup_is_ignored_key(key)) {
             return false;
         }
     }
-    for (char const* key : { "/Type", "/Subtype", "/Width", "/Height",
-                             "/BitsPerComponent", "/ColorSpace", "/SMask",
-                             "/Mask", "/Decode", "/Intent", "/Interpolate",
-                             "/Name", "/BBox", "/Resources",
-                             "/N", "/Range", "/Alternate" }) {
-        if (!dict.hasKey(key)) { continue; }
-        out += key;
-        if (!dedup_canonical(dict.getKey(key), 0, out)) { return false; }
+    auto emitKeys = [&](char const* const* list, size_t count) -> bool {
+        for (size_t i = 0; i < count; ++i) {
+            char const* key = list[i];
+            if (!dict.hasKey(key)) { continue; }
+            out += key;
+            QPDFObjectHandle val = dict.getKey(key);
+            if (l2Enabled && (std::strcmp(key, "/BBox") == 0
+                              || std::strcmp(key, "/Matrix") == 0)
+                && val.isArray()) {
+                if (!dedup_canonical_num_array(val, out)) { return false; }
+            } else {
+                if (!dedup_canonical(val, 0, out, false, l2Enabled)) { return false; }
+            }
+        }
+        return true;
+    };
+    if (l2Enabled) {
+        return emitKeys(kDedupCompareKeysL2,
+                        sizeof(kDedupCompareKeysL2) / sizeof(kDedupCompareKeysL2[0]));
     }
-    return true;
+    return emitKeys(kDedupCompareKeysBase,
+                    sizeof(kDedupCompareKeysBase) / sizeof(kDedupCompareKeysBase[0]));
 }
 
 /// Kanonische Form von /Filter und /DecodeParms – gehört nur dann in den
 /// Schlüssel, wenn rohe (nicht dekodierte) Bytes verglichen werden.
-bool dedup_filter_part(QPDFObjectHandle const& dict, std::string& out)
+bool dedup_filter_part(QPDFObjectHandle const& dict, std::string& out,
+                       bool l2Enabled = true)
 {
-    if (!dedup_canonical(dict.getKey("/Filter"), 0, out)) { return false; }
-    if (!dedup_canonical(dict.getKey("/DecodeParms"), 0, out)) { return false; }
-    if (!dedup_canonical(dict.getKey("/DP"), 0, out)) { return false; }
+    if (!dedup_canonical(dict.getKey("/Filter"), 0, out, false, l2Enabled)) { return false; }
+    if (!dedup_canonical(dict.getKey("/DecodeParms"), 0, out, false, l2Enabled)) { return false; }
+    if (!dedup_canonical(dict.getKey("/DP"), 0, out, false, l2Enabled)) { return false; }
     return true;
 }
 
@@ -7061,7 +7132,8 @@ struct dedup_stream_fingerprint {
 /// Fingerabdruck eines Streams: möglichst dekomprimiert hashen, sonst auf
 /// rohe Bytes inklusive Filter-Form ausweichen. pipeStreamData meldet über
 /// den Rückgabewert, ob ALLE Filter aufgelöst wurden (Muster wie oben).
-dedup_stream_fingerprint dedup_fingerprint_stream(QPDFObjectHandle stream)
+dedup_stream_fingerprint dedup_fingerprint_stream(QPDFObjectHandle stream,
+                                                  bool l2Enabled = true)
 {
     dedup_stream_fingerprint fp;
     try {
@@ -7073,8 +7145,11 @@ dedup_stream_fingerprint dedup_fingerprint_stream(QPDFObjectHandle stream)
         }
         Pl_Buffer collector("dedup");
         Pl_Limit collector_limit("decode-limit", &collector, pdfcore_decode_limit(stream));
-        if (stream.pipeStreamData(&collector_limit, nullptr, 0, qpdf_dl_all,
-                                  /*suppress_warnings=*/true, false)) {
+        bool decoded = false;
+        if (stream.pipeStreamData(&collector_limit, &decoded, 0,
+                                  l2Enabled ? qpdf_dl_generalized : qpdf_dl_all,
+                                  /*suppress_warnings=*/true, false)
+            && (decoded || stream.getDict().getKey("/Filter").isNull())) {
             std::shared_ptr<Buffer> b(collector.getBuffer());
             if (b) {
                 fp.decoded = true;
@@ -7085,7 +7160,7 @@ dedup_stream_fingerprint dedup_fingerprint_stream(QPDFObjectHandle stream)
         }
         if (!raw || !fp.rawSize) { return fp; }
         QPDFObjectHandle dict = stream.getDict();
-        if (!dedup_filter_part(dict, fp.filterPart)) { return fp; }
+        if (!dedup_filter_part(dict, fp.filterPart, l2Enabled)) { return fp; }
         fp.hash = dedup_sha256(raw->getBuffer(), raw->getSize());
         fp.valid = true;
         return fp;
@@ -7095,14 +7170,66 @@ dedup_stream_fingerprint dedup_fingerprint_stream(QPDFObjectHandle stream)
     }
 }
 
+/// Lossless sample key: only qpdf's generalized filters, never DCT/JPX.
+/// Packed-row padding may differ without changing any sample. Image codecs
+/// remain raw-byte comparisons (including all DecodeParms).
+bool dedup_image_pixel_key(pdfcore_document_t *, QPDFObjectHandle stream,
+                           dedup_stream_fingerprint const& fp,
+                           std::string& outKey)
+{
+    outKey.clear();
+    if (!fp.decoded || !stream.isStream()) { return false; }
+    auto d = stream.getDict();
+    auto width = d.getKey("/Width"), height = d.getKey("/Height");
+    if (!width.isInteger() || !height.isInteger()) { return false; }
+    auto w = width.getIntValue(), h = height.getIntValue();
+    if (w <= 0 || h <= 0 || w > 65536 || h > 65536) { return false; }
+    auto mask = d.getKey("/ImageMask");
+    bool isMask = mask.isBool() && mask.getBoolValue();
+    auto bits = d.getKey("/BitsPerComponent");
+    if (!isMask && !bits.isInteger()) { return false; }
+    auto bpc = isMask ? 1 : bits.getIntValue();
+    if (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) { return false; }
+    int comps = isMask ? 1 : color_space_components(d.getKey("/ColorSpace"));
+    if (comps <= 0 || comps > 4) { return false; }
+    size_t rowBits = static_cast<size_t>(w) * comps * bpc;
+    size_t rowBytes = (rowBits + 7) / 8;
+    size_t expected = rowBytes * static_cast<size_t>(h);
+    if (expected > (64u << 20)) { return false; }
+    try {
+        Pl_Buffer collector("dedup-samples");
+        Pl_Limit limit("decode-limit", &collector, pdfcore_decode_limit(stream));
+        bool decoded = false;
+        if (!stream.pipeStreamData(&limit, &decoded, 0, qpdf_dl_generalized, true, false)
+            || !decoded) { return false; }
+        std::unique_ptr<Buffer> bytes(collector.getBuffer());
+        if (!bytes || bytes->getSize() != expected) { return false; }
+        unsigned remainder = rowBits % 8;
+        if (remainder) {
+            unsigned char keep = static_cast<unsigned char>(0xffu << (8 - remainder));
+            for (size_t y = 0; y < static_cast<size_t>(h); ++y) {
+                bytes->getBuffer()[y * rowBytes + rowBytes - 1] &= keep;
+            }
+        }
+        outKey = "samples|" + dedup_sha256(bytes->getBuffer(), expected);
+        return true;
+    } catch (...) { return false; }
+}
+
 /// Ersetzt in direkt besessenen Containern Referenzen auf Duplikate durch
 /// das kanonische Objekt. Rekursion nur über direkte Container – indirekte
 /// Objekte werden separat besucht; die Tiefe ist gekappt.
 void dedup_redirect(QPDFObjectHandle container,
                     std::map<QPDFObjGen, QPDFObjectHandle> const& canonical,
-                    int depth)
+                    int depth, bool handleStreams = true)
 {
     if (depth > 64) { return; }
+    if (handleStreams && container.isStream()) {
+        // L2-Fix: Stream-Dicts (/SMask, /ColorSpace, /Metadata, direkte
+        // /Resources in Form-XObjects) MÜSSEN mit umgebogen werden – in qpdf
+        // liefert stream.isDictionary() false!
+        container = container.getDict();
+    }
     if (container.isDictionary()) {
         // Benannte Kopie der Schlüssel: (a) überlebt replaceKey während des
         // Laufs, (b) Iteration über das getKeys()-Temporary selbst ist auf
@@ -7117,7 +7244,7 @@ void dedup_redirect(QPDFObjectHandle container,
                 continue;
             }
             if (value.isDictionary() || value.isArray()) {
-                dedup_redirect(value, canonical, depth + 1);
+                dedup_redirect(value, canonical, depth + 1, handleStreams);
             }
         }
     } else if (container.isArray()) {
@@ -7131,7 +7258,7 @@ void dedup_redirect(QPDFObjectHandle container,
                 continue;
             }
             if (value.isDictionary() || value.isArray()) {
-                dedup_redirect(value, canonical, depth + 1);
+                dedup_redirect(value, canonical, depth + 1, handleStreams);
             }
         }
     }
@@ -7144,7 +7271,7 @@ void dedup_redirect(QPDFObjectHandle container,
 /// Masterplan D3: Objekte ohne eigene Identität – zwei inhaltsgleiche
 /// Exemplare sind austauschbar. Alles mit Identität (/OCG, /OCMD, /Annot,
 /// /StructElem, /Action, /Page, Formularfelder, Baumknoten …) bleibt einzeln.
-bool dedup_is_value_object(QPDFObjectHandle const& obj)
+bool dedup_is_value_object(QPDFObjectHandle const& obj, bool l2Enabled = true)
 {
     if (obj.isArray()) {
         // Farbräume: [/ICCBased …], [/Indexed …], [/Separation …] usw.
@@ -7159,10 +7286,15 @@ bool dedup_is_value_object(QPDFObjectHandle const& obj)
     if (!obj.isDictionary()) { return false; }
     QPDFObjectHandle type = obj.getKey("/Type");
     if (type.isName()) {
+        std::string const tn = type.getName();
+        if (l2Enabled && tn == "/Group") {
+            QPDFObjectHandle s = obj.getKey("/S");
+            return s.isName() && s.getName() == "/Transparency";
+        }
         static std::set<std::string> const valueTypes = {
             "/ExtGState", "/FontDescriptor", "/Encoding", "/Font", "/Pattern",
             "/Mask", "/Halftone"};
-        return valueTypes.count(type.getName()) != 0;
+        return valueTypes.count(tn) != 0;
     }
     // Ohne /Type: Wert, solange nichts auf Identität hinweist. /Subtype
     // (Annotationen), /S (Aktionen, Strukturelemente), /P und /Parent
@@ -7210,6 +7342,8 @@ int pdfcore_deduplicate_document(pdfcore_document_t *doc,
         // Fallback: verschlüsselte Dokumente bleiben unangetastet.
         if (doc->qpdf.getTrailer().hasKey("/Encrypt")) { return PDFCORE_OK; }
 
+        bool const l2Enabled = !lever_disabled("PDFTOOLS_DISABLE_L2");
+
         // Alle indirekten Objekte aufsteigend – die erste Begegnung eines
         // Schlüssels ist das kanonische Objekt (niedrigste Objektnummer).
         std::vector<QPDFObjectHandle> objects = doc->qpdf.getAllObjects();
@@ -7228,71 +7362,237 @@ int pdfcore_deduplicate_document(pdfcore_document_t *doc,
         if (root.isIndirect()) { protectedObjects.insert(root.getObjGen()); }
         dedup_protect_page_tree(root.getKey("/Pages"), protectedObjects);
 
-        std::map<std::string, QPDFObjectHandle> canonicalByKey;
-        std::map<QPDFObjGen, QPDFObjectHandle> canonicalByObjGen;
         int mergedStreams = 0;
         int mergedObjects = 0;
         long long savedBytes = 0;
 
-        for (auto const& obj : objects) {
-            QPDFObjGen og = obj.getObjGen();
-
-            if (!obj.isStream()) {
-                // Nur Dicts und Arrays – Skalare liegen praktisch immer
-                // direkt und bräuchten keine Referenz.
-                if (!obj.isDictionary() && !obj.isArray()) { continue; }
-                // Katalog und Seitenbaum niemals anfassen (siehe oben).
-                if (protectedObjects.count(og)) { continue; }
-                // Masterplan D3: Positivliste statt Ausschlussliste. Vorher
-                // wurde jedes inhaltsgleiche Dictionary zusammengelegt außer
-                // /T, /Names, /Limits, /Kids – zwei gleichnamige Ebenen (OCG)
-                // wurden so EIN Objekt und ließen sich nicht mehr einzeln
-                // schalten. Zusammengelegt werden nur noch reine Werte.
-                if (!dedup_is_value_object(obj)) { continue; }
-                std::string serial;
-                if (!dedup_canonical(obj, 0, serial, true)) { continue; }
-                auto it = canonicalByKey.find(serial);
+        if (!l2Enabled) {
+            std::map<std::string, QPDFObjectHandle> canonicalByKey;
+            std::map<QPDFObjGen, QPDFObjectHandle> canonicalByObjGen;
+            for (auto const& obj : objects) {
+                QPDFObjGen og = obj.getObjGen();
+                if (!obj.isStream()) {
+                    if (!obj.isDictionary() && !obj.isArray()) { continue; }
+                    if (protectedObjects.count(og)) { continue; }
+                    if (!dedup_is_value_object(obj, false)) { continue; }
+                    std::string serial;
+                    if (!dedup_canonical(obj, 0, serial, true, false)) { continue; }
+                    auto it = canonicalByKey.find(serial);
+                    if (it == canonicalByKey.end()) {
+                        canonicalByKey.emplace(serial, obj);
+                        continue;
+                    }
+                    canonicalByObjGen[og] = it->second;
+                    ++mergedObjects;
+                    savedBytes += static_cast<long long>(serial.size());
+                    continue;
+                }
+                QPDFObjectHandle dict = obj.getDict();
+                QPDFObjectHandle type = dict.getKey("/Type");
+                std::string t = type.isName() ? type.getName() : std::string();
+                if (t == "/ObjStm" || t == "/XRef") { continue; }
+                if (dedup_has_jbig2_globals(dict)) { continue; }
+                dedup_stream_fingerprint fp = dedup_fingerprint_stream(obj, false);
+                std::string dictPart;
+                if (!fp.valid || !dedup_stream_dict_part(dict, dictPart, false)) { continue; }
+                std::string key = fp.decoded
+                    ? "D|" + fp.hash + "|" + dictPart
+                    : "R|" + fp.filterPart + "|" + fp.hash + "|" + dictPart;
+                auto it = canonicalByKey.find(key);
                 if (it == canonicalByKey.end()) {
-                    canonicalByKey.emplace(serial, obj);
+                    canonicalByKey.emplace(key, obj);
                     continue;
                 }
                 canonicalByObjGen[og] = it->second;
-                ++mergedObjects;
-                savedBytes += static_cast<long long>(serial.size());
-                continue;
+                ++mergedStreams;
+                savedBytes += fp.rawSize;
             }
-
-            // Streams: qpdf-Interna und JBIG2Globals-Kandidaten bleiben draußen.
-            QPDFObjectHandle dict = obj.getDict();
-            QPDFObjectHandle type = dict.getKey("/Type");
-            std::string t = type.isName() ? type.getName() : std::string();
-            if (t == "/ObjStm" || t == "/XRef") { continue; }
-            if (dedup_has_jbig2_globals(dict)) { continue; }
-
-            dedup_stream_fingerprint fp = dedup_fingerprint_stream(obj);
-            std::string dictPart;
-            if (!fp.valid || !dedup_stream_dict_part(dict, dictPart)) { continue; }
-
-            std::string key = fp.decoded
-                ? "D|" + fp.hash + "|" + dictPart
-                : "R|" + fp.filterPart + "|" + fp.hash + "|" + dictPart;
-            auto it = canonicalByKey.find(key);
-            if (it == canonicalByKey.end()) {
-                canonicalByKey.emplace(key, obj);
-                continue;
+            if (!canonicalByObjGen.empty()) {
+                for (auto const& obj : objects) {
+                    dedup_redirect(obj, canonicalByObjGen, 0, false);
+                }
+                dedup_redirect(doc->qpdf.getTrailer(), canonicalByObjGen, 0, false);
             }
-            canonicalByObjGen[og] = it->second;
-            ++mergedStreams;
-            savedBytes += fp.rawSize;
-        }
+        } else {
+            // L2: Fixpunkt-Dedup (Kinder → Eltern, max. 8 Durchläufe).
+            // Stream-Fingerprints werden einmalig gecacht; nur die Dict-Teile
+            // ändern sich durch Redirects. Bei Duplikaten gewinnt das kleinste
+            // rawSize (Tie-Break: niedrigste Objektnummer).
+            std::map<QPDFObjGen, dedup_stream_fingerprint> fpCache;
+            std::map<QPDFObjGen, std::string> pixelKeyCache;
+            std::set<QPDFObjGen> superseded;
 
-        if (!canonicalByObjGen.empty()) {
-            // Referenzen über alle Objekte und den Trailer umbiegen. Der
-            // Writer verwirft anschließend die verwaisten Objekte.
+            // Vorauswahl potenzieller Dedup-Kandidaten (filtert z. B. 950k
+            // StructElems einmalig im ersten Durchlauf aus).
+            std::vector<QPDFObjectHandle> candidates;
+            candidates.reserve(objects.size());
             for (auto const& obj : objects) {
-                dedup_redirect(obj, canonicalByObjGen, 0);
+                QPDFObjGen og = obj.getObjGen();
+                if (obj.isStream()) {
+                    QPDFObjectHandle dict = obj.getDict();
+                    QPDFObjectHandle type = dict.getKey("/Type");
+                    std::string t = type.isName() ? type.getName() : std::string();
+                    if (t == "/ObjStm" || t == "/XRef") { continue; }
+                    if (dedup_has_jbig2_globals(dict)) { continue; }
+                    candidates.push_back(obj);
+                } else if ((obj.isDictionary() || obj.isArray())
+                           && !protectedObjects.count(og)
+                           && dedup_is_value_object(obj, true)) {
+                    candidates.push_back(obj);
+                }
             }
-            dedup_redirect(doc->qpdf.getTrailer(), canonicalByObjGen, 0);
+
+            int const maxPasses = 8;
+            for (int pass = 0; pass < maxPasses; ++pass) {
+                struct StreamEntry {
+                    QPDFObjectHandle obj;
+                    long long rawSize;
+                    std::string dictPart;
+                    dedup_stream_fingerprint fp;
+                };
+                std::map<std::string, std::vector<QPDFObjectHandle>> valueGroups;
+                std::map<std::string, std::vector<StreamEntry>> streamGroups;
+                std::map<std::string, std::vector<StreamEntry>> imageByDictPart;
+
+                for (auto const& obj : candidates) {
+                    QPDFObjGen og = obj.getObjGen();
+                    if (superseded.count(og)) { continue; }
+
+                    if (!obj.isStream()) {
+                        std::string serial;
+                        if (!dedup_canonical(obj, 0, serial, true, true)) { continue; }
+                        valueGroups[serial].push_back(obj);
+                        continue;
+                    }
+
+                    QPDFObjectHandle dict = obj.getDict();
+                    std::string dictPart;
+                    if (!dedup_stream_dict_part(dict, dictPart, true)) { continue; }
+
+                    auto fit = fpCache.find(og);
+                    if (fit == fpCache.end()) {
+                        fit = fpCache.emplace(og, dedup_fingerprint_stream(obj, true)).first;
+                    }
+                    dedup_stream_fingerprint const& fp = fit->second;
+                    if (!fp.valid) { continue; }
+
+                    std::string key = fp.decoded
+                        ? "D|" + fp.hash + "|" + dictPart
+                        : "R|" + fp.filterPart + "|" + fp.hash + "|" + dictPart;
+                    StreamEntry se{obj, fp.rawSize, dictPart, fp};
+                    streamGroups[key].push_back(se);
+
+                    QPDFObjectHandle st = dict.getKey("/Subtype");
+                    if (st.isName() && st.getName() == "/Image") {
+                        imageByDictPart[dictPart].push_back(std::move(se));
+                    }
+                }
+
+                std::map<QPDFObjGen, QPDFObjectHandle> passCanonical;
+
+                // 1. Value-Objekte zusammenführen (niedrigste Objektnummer).
+                for (auto const& entry : valueGroups) {
+                    auto const& grp = entry.second;
+                    if (grp.size() < 2) { continue; }
+                    QPDFObjectHandle const& canon = grp[0];
+                    for (size_t i = 1; i < grp.size(); ++i) {
+                        QPDFObjGen og = grp[i].getObjGen();
+                        passCanonical[og] = canon;
+                        superseded.insert(og);
+                        ++mergedObjects;
+                        savedBytes += static_cast<long long>(entry.first.size());
+                    }
+                }
+
+                // 2. Exakte/dekodierte Stream-Gruppen (kleinstes rawSize gewinnt).
+                for (auto const& entry : streamGroups) {
+                    auto const& grp = entry.second;
+                    if (grp.size() < 2) { continue; }
+                    size_t bestIdx = 0;
+                    for (size_t i = 1; i < grp.size(); ++i) {
+                        if (grp[i].rawSize < grp[bestIdx].rawSize) {
+                            bestIdx = i;
+                        }
+                    }
+                    QPDFObjectHandle const& canon = grp[bestIdx].obj;
+                    for (size_t i = 0; i < grp.size(); ++i) {
+                        if (i == bestIdx) { continue; }
+                        QPDFObjGen og = grp[i].obj.getObjGen();
+                        passCanonical[og] = canon;
+                        superseded.insert(og);
+                        ++mergedStreams;
+                        savedBytes += grp[i].rawSize;
+                    }
+                }
+
+                // 3. Lossless sample dedup, including packed-row padding.
+                // DCT/JPX/CCITT never enter this path; codec parameters remain
+                // part of their exact raw-stream comparison above.
+                for (auto const& bucket : imageByDictPart) {
+                    std::vector<StreamEntry const*> live;
+                    for (auto const& se : bucket.second) {
+                        if (!superseded.count(se.obj.getObjGen())) {
+                            live.push_back(&se);
+                        }
+                    }
+                    if (live.size() < 2) { continue; }
+                    std::map<std::string, std::vector<StreamEntry const*>> pixGroups;
+                    for (auto const* se : live) {
+                        QPDFObjGen og = se->obj.getObjGen();
+                        auto pit = pixelKeyCache.find(og);
+                        if (pit == pixelKeyCache.end()) {
+                            std::string pk;
+                            dedup_image_pixel_key(doc, se->obj, se->fp, pk);
+                            pit = pixelKeyCache.emplace(og, std::move(pk)).first;
+                        }
+                        if (!pit->second.empty()) {
+                            pixGroups[pit->second].push_back(se);
+                        }
+                    }
+                    for (auto const& pg : pixGroups) {
+                        auto const& grp = pg.second;
+                        if (grp.size() < 2) { continue; }
+                        size_t bestIdx = 0;
+                        for (size_t i = 1; i < grp.size(); ++i) {
+                            if (grp[i]->rawSize < grp[bestIdx]->rawSize) {
+                                bestIdx = i;
+                            }
+                        }
+                        QPDFObjectHandle const& canon = grp[bestIdx]->obj;
+                        for (size_t i = 0; i < grp.size(); ++i) {
+                            if (i == bestIdx) { continue; }
+                            QPDFObjGen og = grp[i]->obj.getObjGen();
+                            passCanonical[og] = canon;
+                            superseded.insert(og);
+                            ++mergedStreams;
+                            savedBytes += grp[i]->rawSize;
+                        }
+                    }
+                }
+
+                if (passCanonical.empty()) { break; }
+
+                for (auto& redirect : passCanonical) {
+                    std::set<QPDFObjGen> seenRedirects;
+                    while (true) {
+                        QPDFObjGen targetOg = redirect.second.getObjGen();
+                        auto target = passCanonical.find(targetOg);
+                        if (target == passCanonical.end()
+                            || !seenRedirects.insert(targetOg).second) {
+                            break;
+                        }
+                        redirect.second = target->second;
+                    }
+                }
+
+                // Referenzen über alle nicht-verwaisten Objekte (inkl. Stream-Dicts)
+                // und den Trailer umbiegen.
+                for (auto const& obj : objects) {
+                    if (superseded.count(obj.getObjGen())) { continue; }
+                    dedup_redirect(obj, passCanonical, 0, true);
+                }
+                dedup_redirect(doc->qpdf.getTrailer(), passCanonical, 0, true);
+            }
         }
 
         if (stats) {
@@ -8097,16 +8397,86 @@ int pdfcore_font_audit(pdfcore_document_t *doc,
             stats->font_file_streams = static_cast<int>(fileStreams.size());
         }
 
+        bool const l2Enabled = !lever_disabled("PDFTOOLS_DISABLE_L2");
         if (!canonicalByObjGen.empty()) {
             // Referenzen über alle Objekte und den Trailer umbiegen (Muster
             // wie im Document-Dedup); der Writer verwirft die Verwaisten.
             for (auto const& obj : objects) {
-                dedup_redirect(obj, canonicalByObjGen, 0);
+                dedup_redirect(obj, canonicalByObjGen, 0, l2Enabled);
             }
-            dedup_redirect(doc->qpdf.getTrailer(), canonicalByObjGen, 0);
+            dedup_redirect(doc->qpdf.getTrailer(), canonicalByObjGen, 0, l2Enabled);
             if (stats) {
                 stats->duplicate_font_refs_removed =
                     static_cast<int>(canonicalByObjGen.size());
+            }
+        }
+
+        // L2: Identische /FontFile*-Ströme und /FontDescriptor-Dicts teilen,
+        // auch wenn /W, /CIDToGIDMap oder /Encoding der Font-Dicts abweichen
+        // (z. B. 3× 370 KB DejaVuSans in arxiv_2103_00020).
+        if (l2Enabled) {
+            std::map<std::string, std::pair<QPDFObjectHandle, long long>> canonFontFile;
+            std::map<QPDFObjGen, QPDFObjectHandle> fileRedirect;
+            std::vector<QPDFObjectHandle> descriptors;
+            std::set<QPDFObjGen> seenDescs;
+            for (auto const& obj : objects) {
+                if (!font5_is_font_dict(obj)) { continue; }
+                if (canonicalByObjGen.count(obj.getObjGen())) { continue; }
+                QPDFObjectHandle subtype = obj.getKey("/Subtype");
+                if (subtype.isName() && subtype.getName() == "/Type3") { continue; }
+                QPDFObjectHandle desc = font5_descriptor_of(obj);
+                if (!desc.isDictionary()) { continue; }
+                if (desc.isIndirect() && !seenDescs.insert(desc.getObjGen()).second) {
+                    continue;
+                }
+                descriptors.push_back(desc);
+                for (char const* fk : { "/FontFile", "/FontFile2", "/FontFile3" }) {
+                    QPDFObjectHandle file = desc.getKey(fk);
+                    if (!file.isStream() || !file.isIndirect()) { continue; }
+                    QPDFObjGen fog = file.getObjGen();
+                    auto fit = fileRedirect.find(fog);
+                    if (fit != fileRedirect.end()) {
+                        desc.replaceKey(fk, fit->second);
+                        continue;
+                    }
+                    dedup_stream_fingerprint fp = dedup_fingerprint_stream(file, true);
+                    if (!fp.valid) { continue; }
+                    QPDFObjectHandle fdict = file.getDict();
+                    std::string fkey = std::string(fk) + "|"
+                        + (fp.decoded ? "D|" : "R|" + fp.filterPart + "|")
+                        + fp.hash + "|";
+                    if (!dedup_stream_dict_part(fdict, fkey, true)) { continue; }
+                    auto cit = canonFontFile.find(fkey);
+                    if (cit == canonFontFile.end()) {
+                        canonFontFile.emplace(fkey, std::make_pair(file, fp.rawSize));
+                    } else if (cit->second.first.getObjGen() != fog) {
+                        desc.replaceKey(fk, cit->second.first);
+                        fileRedirect.emplace(fog, cit->second.first);
+                        if (countedOrphanedFiles.insert(fog).second) {
+                            savedBytes += fp.rawSize;
+                        }
+                    }
+                }
+            }
+            // Danach identische indirekte /FontDescriptor-Dicts teilen.
+            std::map<std::string, QPDFObjectHandle> canonDesc;
+            std::map<QPDFObjGen, QPDFObjectHandle> descRedirect;
+            for (auto const& desc : descriptors) {
+                if (!desc.isIndirect()) { continue; }
+                std::string dkey;
+                if (!font5_serial(desc, dkey, 0)) { continue; }
+                auto dit = canonDesc.find(dkey);
+                if (dit == canonDesc.end()) {
+                    canonDesc.emplace(dkey, desc);
+                } else if (dit->second.getObjGen() != desc.getObjGen()) {
+                    descRedirect[desc.getObjGen()] = dit->second;
+                }
+            }
+            if (!descRedirect.empty()) {
+                for (auto const& obj : objects) {
+                    dedup_redirect(obj, descRedirect, 0, true);
+                }
+                dedup_redirect(doc->qpdf.getTrailer(), descRedirect, 0, true);
             }
         }
 
@@ -8609,6 +8979,11 @@ struct font6_usage {
     std::map<QPDFObjGen, std::set<unsigned>> codes;
     std::set<QPDFObjGen> unscannable;
     std::map<QPDFObjGen, std::set<int>> pages;
+    bool complete = true; // any ambiguous consumer disables all subsetting
+    /// Memoisierung bereits gescannter Form-XObjects (formOg, resOg) → darin
+    /// referenzierte Font-ObjGens (spart 168× Redekodierung identischer Formen).
+    std::map<std::pair<QPDFObjGen, QPDFObjGen>, std::set<QPDFObjGen>> visitedForms;
+    std::set<QPDFObjGen> visitedFormStreams;
 };
 
 /// Rohe String-Bytes je Font-Typ interpretieren: Simple = Byte je Code,
@@ -8677,6 +9052,7 @@ void font6_read_literal(std::string const& b, size_t& i, size_t n,
             --depth;
             ++i;
             if (depth == 0) { break; }
+            out += c;
             continue;
         }
         out += c;
@@ -8771,16 +9147,26 @@ bool font6_scan_tokens(std::string const& bytes,
             }
             std::string hex;
             ++i;
-            while (i < n && bytes[i] != '>') { hex += bytes[i]; ++i; }
-            if (i < n) { ++i; }
-            // Paare bilden; ungerader Restnibble entfällt.
-            std::string raw;
-            for (size_t k = 0; k + 1 < hex.size(); k += 2) {
-                unsigned hi = 0, lo = 0;
-                if (font6_hex_nibble(hex[k], hi)
-                    && font6_hex_nibble(hex[k + 1], lo)) {
-                    raw += static_cast<char>((hi << 4) | lo);
+            while (i < n && bytes[i] != '>') {
+                unsigned char hc = static_cast<unsigned char>(bytes[i]);
+                if (!(hc == ' ' || hc == '\t' || hc == '\n' || hc == '\r'
+                      || hc == '\f' || hc == 0)) {
+                    hex += bytes[i];
                 }
+                ++i;
+            }
+            if (i >= n) { return false; }
+            ++i;
+            // PDF 32000-1 §7.3.4.3: Whitespace ignorieren, ungerade Nibble-Zahl
+            // mit angehängter 0 auffüllen.
+            std::string raw;
+            for (size_t k = 0; k < hex.size(); k += 2) {
+                unsigned hi = 0, lo = 0;
+                if (!font6_hex_nibble(hex[k], hi)) { return false; }
+                if (k + 1 < hex.size()) {
+                    if (!font6_hex_nibble(hex[k + 1], lo)) { return false; }
+                }
+                raw += static_cast<char>((hi << 4) | lo);
             }
             pending.push_back(std::move(raw));
             continue;
@@ -8833,8 +9219,18 @@ bool font6_scan_tokens(std::string const& bytes,
                     currentFont = fontStack.back();
                     fontStack.pop_back();
                 }
+            } else if (op == "gs" && !lastName.empty()) {
+                clearPending();
+                auto ext = resources.isDictionary() ? resources.getKey("/ExtGState")
+                                                     : QPDFObjectHandle::newNull();
+                auto state = ext.isDictionary() ? ext.getKey("/" + lastName)
+                                                : QPDFObjectHandle::newNull();
+                if (state.isDictionary() && state.hasKey("/Font")) {
+                    usage.complete = false;
+                }
             } else if (op == "Do" && !lastName.empty()) {
                 clearPending();
+                if (depth >= 16) { usage.complete = false; }
                 if (depth < 16 && !resources.isNull()
                     && resources.isDictionary()) {
                     QPDFObjectHandle xobjects = resources.getKey("/XObject");
@@ -8848,9 +9244,45 @@ bool font6_scan_tokens(std::string const& bytes,
                                 if (own.isNull() || !own.isDictionary()) {
                                     own = resources;   // Namensraum erben
                                 }
-                                std::vector<QPDFObjectHandle> one = { form };
-                                font6_walk_consumer(one, own, usage,
-                                                    depth + 1, page);
+                                QPDFObjGen formOg = form.isIndirect()
+                                    ? form.getObjGen() : QPDFObjGen(0, 0);
+                                QPDFObjGen resOg = own.isIndirect()
+                                    ? own.getObjGen() : QPDFObjGen(0, 0);
+                                if (form.isIndirect()) {
+                                    usage.visitedFormStreams.insert(formOg);
+                                }
+                                auto visitKey = std::make_pair(formOg, resOg);
+                                auto vit = form.isIndirect() && own.isIndirect()
+                                    ? usage.visitedForms.find(visitKey)
+                                    : usage.visitedForms.end();
+                                if (vit != usage.visitedForms.end()) {
+                                    if (page >= 0) {
+                                        for (auto const& fog : vit->second) {
+                                            usage.pages[fog].insert(page);
+                                        }
+                                    }
+                                } else {
+                                    std::set<QPDFObjGen> usedInForm;
+                                    if (form.isIndirect() && own.isIndirect()) {
+                                        usage.visitedForms.emplace(visitKey, usedInForm);
+                                    }
+                                    std::vector<QPDFObjectHandle> one = { form };
+                                    if (!font6_walk_consumer(one, own, usage, depth + 1, page)) {
+                                        usage.complete = false;
+                                    }
+                                    if (form.isIndirect() && own.isIndirect()) {
+                                        auto fm = own.getKey("/Font");
+                                        if (fm.isDictionary()) {
+                                            for (auto const& fk : fm.getKeys()) {
+                                                auto fv = fm.getKey(fk);
+                                                if (fv.isIndirect()) {
+                                                    usedInForm.insert(fv.getObjGen());
+                                                }
+                                            }
+                                        }
+                                        usage.visitedForms[visitKey] = std::move(usedInForm);
+                                    }
+                                }
                             }
                         }
                     }
@@ -8878,15 +9310,19 @@ bool font6_walk_consumer(std::vector<QPDFObjectHandle> const& contents,
     if (depth > 16) { return false; }
     QPDFObjectHandle fontMap;
     bool hasMap = false;
+    bool hasXObj = false;
     if (!resources.isNull() && resources.isDictionary()) {
         fontMap = resources.getKey("/Font");
         hasMap = !fontMap.isNull() && fontMap.isDictionary();
+        QPDFObjectHandle xobjs = resources.getKey("/XObject");
+        hasXObj = !xobjs.isNull() && xobjs.isDictionary();
     }
-    if (!hasMap) { return true; }   // ohne Font-Map kann hier nichts genutzt werden
+    // Auch ohne eigene /Font-Map müssen /XObject-Form-Aufrufe (Do) gescannt
+    // werden – eingebettete Diagramme (z. B. matplotlib) tragen eigene /Font-Maps!
 
     font6_consumer_usage local;
     bool scanned = true;
-    if (hasMap) {
+    {
         // V2-5-Fix – dieselbe Konkatenations-Regel wie in font5_walk_consumer:
         // Tf-Kontext und String-Operanden (Tj/TJ/'/") dürfen über
         // /Contents-Array-Grenzen geteilt sein; je-Stream-Scannen verliert
@@ -8915,6 +9351,40 @@ bool font6_walk_consumer(std::vector<QPDFObjectHandle> const& contents,
             && !font6_scan_tokens(bytes, resources, local, usage, depth, page)) {
             scanned = false;
         }
+    }
+
+    if (!scanned) { usage.complete = false; }
+    // A Form can inherit the caller's text state even with its own
+    // Resources. We cannot resolve that state by resource name here.
+    if (!hasMap && (!local.unbound.empty() || !local.byName.empty())) {
+        usage.complete = false;
+    }
+    for (auto const& entry : local.byName) {
+        if (!hasMap || !fontMap.getKey("/" + entry.first).isIndirect()) {
+            usage.complete = false;
+        }
+    }
+    if (!hasMap) {
+        // Konservativ: wenn ein Container mit /XObject unscanbar war, markiere
+        // alle Fonts in seinen Kind-Formen als unscanbar.
+        if (!scanned && hasXObj) {
+            QPDFObjectHandle xobjs = resources.getKey("/XObject");
+            std::set<std::string> const xkeys = xobjs.getKeys();
+            for (auto const& xk : xkeys) {
+                QPDFObjectHandle xo = xobjs.getKey(xk);
+                if (!xo.isStream()) { continue; }
+                QPDFObjectHandle xres = dict_of(xo).getKey("/Resources");
+                if (!xres.isDictionary()) { continue; }
+                QPDFObjectHandle xfm = xres.getKey("/Font");
+                if (!xfm.isDictionary()) { continue; }
+                std::set<std::string> const fkeys = xfm.getKeys();
+                for (auto const& fk : fkeys) {
+                    QPDFObjectHandle fv = xfm.getKey(fk);
+                    if (fv.isIndirect()) { usage.unscannable.insert(fv.getObjGen()); }
+                }
+            }
+        }
+        return scanned;
     }
 
     std::set<std::string> const keys = fontMap.getKeys();
@@ -9085,6 +9555,66 @@ bool font6_rewrite_w(QPDFObjectHandle const& w,
     return true;
 }
 
+/// L1: Löst einen Type0/CIDFontType2-Font samt /CIDToGIDMap (/Identity oder
+/// 2-Byte-Big-Endian-Stream) auf die tatsächlich benötigten TrueType-GIDs auf.
+/// Liefert false bei jedem Zweifel (unbekanntes Encoding, Nicht-CIDFontType2,
+/// fehlendes FontFile2, unlesbare/ungerade CIDToGIDMap).
+bool font6_resolve_cid_font(QPDFObjectHandle const& dict,
+                            std::set<unsigned> const& usedCids,
+                            bool allowCidMapStream,
+                            QPDFObjectHandle& outDescendant,
+                            QPDFObjectHandle& outDescriptor,
+                            QPDFObjectHandle& outFile,
+                            std::set<unsigned>& outGids)
+{
+    outGids.clear();
+    QPDFObjectHandle st = dict.getKey("/Subtype");
+    if (!st.isName() || st.getName() != "/Type0") { return false; }
+    QPDFObjectHandle enc = dict.getKey("/Encoding");
+    if (!enc.isName()) { return false; }
+    std::string const encName = enc.getName();
+    if (encName != "/Identity-H" && encName != "/Identity-V") {
+        return false;   // vordefinierte CJK-CMaps: konservativ behalten
+    }
+    QPDFObjectHandle kids = dict.getKey("/DescendantFonts");
+    if (!kids.isArray()) { return false; }
+    std::vector<QPDFObjectHandle> const entries = kids.getArrayAsVector();
+    if (entries.size() != 1 || !entries[0].isDictionary()) { return false; }
+    outDescendant = entries[0];
+    QPDFObjectHandle dst = outDescendant.getKey("/Subtype");
+    if (!dst.isName() || dst.getName() != "/CIDFontType2") { return false; }
+    QPDFObjectHandle ddesc = outDescendant.getKey("/FontDescriptor");
+    if (!ddesc.isDictionary()) { return false; }
+    outDescriptor = ddesc;
+    outFile = ddesc.getKey("/FontFile2");
+    if (!outFile.isStream()) { return false; }
+
+    QPDFObjectHandle gidMap = outDescendant.getKey("/CIDToGIDMap");
+    if (gidMap.isNull() || (gidMap.isName() && gidMap.getName() == "/Identity")) {
+        outGids = usedCids;
+        outGids.insert(0);
+        return true;
+    }
+    if (gidMap.isStream()) {
+        if (!allowCidMapStream) { return false; }
+        std::string mapBytes;
+        if (!font6_content_stream_bytes(gidMap, mapBytes)) { return false; }
+        if (mapBytes.empty() || (mapBytes.size() % 2 != 0)) { return false; }
+        for (unsigned cid : usedCids) {
+            size_t const off = static_cast<size_t>(cid) * 2;
+            if (off + 1 < mapBytes.size()) {
+                unsigned const gid =
+                    (static_cast<unsigned>(static_cast<unsigned char>(mapBytes[off])) << 8)
+                    | static_cast<unsigned>(static_cast<unsigned char>(mapBytes[off + 1]));
+                outGids.insert(gid);
+            }
+        }
+        outGids.insert(0);   // .notdef immer erhalten
+        return true;
+    }
+    return false;
+}
+
 /// Subsettet EINEN Font-Dict (alles-oder-nichts). false = Font bleibt
 /// unangetastet. Bei Erfolg trägt `savedBytes` die gesparten Programmbytes.
 /// `dict` ist eine Kopie des Handles – qpdf-Handles teilen das Objekt,
@@ -9108,10 +9638,12 @@ bool font6_subset_one(QPDF& qpdf, QPDFObjectHandle dict,
         std::string const st = subtype.getName();
         if (used.empty()) { return false; }   // ohne Benutzung nichts tun
 
+        bool const l1Enabled = !lever_disabled("PDFTOOLS_DISABLE_L1");
         bool cidMode = false;
         QPDFObjectHandle file;          // FontFile2-Programmstrom
         QPDFObjectHandle descriptor;    // Dict, das /FontFile2 trägt
         QPDFObjectHandle descendant;    // CIDFontType2 bei Type0
+        std::set<unsigned> targetGids;
 
         if (st == "/TrueType") {
             descriptor = font5_descriptor_of(dict);
@@ -9120,27 +9652,10 @@ bool font6_subset_one(QPDF& qpdf, QPDFObjectHandle dict,
             if (!file.isStream()) { return false; }
         } else if (st == "/Type0") {
             cidMode = true;
-            QPDFObjectHandle enc = dict.getKey("/Encoding");
-            if (!enc.isName()) { return false; }
-            std::string const encName = enc.getName();
-            if (encName != "/Identity-H" && encName != "/Identity-V") {
-                return false;   // vordefinierte CJK-CMaps: konservativ behalten
+            if (!font6_resolve_cid_font(dict, used, l1Enabled,
+                                        descendant, descriptor, file, targetGids)) {
+                return false;
             }
-            QPDFObjectHandle kids = dict.getKey("/DescendantFonts");
-            if (!kids.isArray()) { return false; }
-            std::vector<QPDFObjectHandle> const entries = kids.getArrayAsVector();
-            if (entries.empty() || !entries[0].isDictionary()) { return false; }
-            descendant = entries[0];
-            QPDFObjectHandle dst = descendant.getKey("/Subtype");
-            if (!dst.isName() || dst.getName() != "/CIDFontType2") { return false; }
-            QPDFObjectHandle ddesc = descendant.getKey("/FontDescriptor");
-            if (!ddesc.isDictionary()) { return false; }
-            descriptor = ddesc;
-            file = ddesc.getKey("/FontFile2");
-            if (!file.isStream()) { return false; }
-            QPDFObjectHandle gidMap = descendant.getKey("/CIDToGIDMap");
-            if (gidMap.isStream()) { return false; }   // Nicht-Identity-Mapping
-            // Name /Identity oder fehlender Eintrag = Identity (Spec-Default)
         } else {
             return false;   // Type1/CFF/Type3/OpenType/…: Phase 5b fasst sie nicht an
         }
@@ -9282,21 +9797,10 @@ bool font6_subset_one(QPDF& qpdf, QPDFObjectHandle dict,
             }
         }
 
-        // --- CID-Pfad: /W parsebar? (Vorprüfung, Mutation später) ---------
-        std::vector<QPDFObjectHandle> newW;
-        bool rewriteW = false;
-        if (cidMode) {
-            QPDFObjectHandle w = dict.getKey("/W");
-            if (w.isArray()) {
-                if (!font6_rewrite_w(w, used, newW)) { return false; }
-                rewriteW = true;
-            }
-            // fehlendes /W: Breiten kommen aus hmtx – nichts zu tun
-        }
-
         // --- Subset ausführen ----------------------------------------------
         std::string subset;
-        if (!font6_run_subset(program, unicodes, used, cidMode, subset)) {
+        if (!font6_run_subset(program, unicodes, cidMode ? targetGids : used,
+                              cidMode, subset)) {
             return false;
         }
         if (subset.size() >= program.size()) { return false; }   // Never-Grow je Font
@@ -9308,20 +9812,18 @@ bool font6_subset_one(QPDF& qpdf, QPDFObjectHandle dict,
         // V2-8: im Trockenlauf (mutate = false) entfällt dieser Block –
         // geplant wurde trotzdem vollständig, die Schätzung ist echt.
         if (mutate) {
-        std::string content(subset);
-        QPDFObjectHandle newFile = qpdf.newStream(content);
-        newFile.getDict().replaceKey(
-            "/Length1", QPDFObjectHandle::newInteger(
-                static_cast<long long>(subset.size())));
-        QPDFObjectHandle indirect = qpdf.makeIndirectObject(newFile);
-        descriptor.replaceKey("/FontFile2", indirect);
-
-        if (cidMode) {
-            if (rewriteW) {
-                dict.replaceKey("/W", QPDFObjectHandle::newArray(newW));
+            std::string content(subset);
+            QPDFObjectHandle newFile = qpdf.newStream(content);
+            newFile.getDict().replaceKey(
+                "/Length1", QPDFObjectHandle::newInteger(
+                    static_cast<long long>(subset.size())));
+            QPDFObjectHandle indirect = qpdf.makeIndirectObject(newFile);
+            descriptor.replaceKey("/FontFile2", indirect);
+            if (cidMode && descriptor.hasKey("/CIDSet")) {
+                descriptor.removeKey("/CIDSet");
             }
-        } else {
-            if (widthsShrink) {
+
+            if (!cidMode && widthsShrink) {
                 std::vector<QPDFObjectHandle> trimmed(
                     widths.begin() + static_cast<long>(newFirst - firstChar),
                     widths.begin() + static_cast<long>(newLast - firstChar) + 1);
@@ -9339,6 +9841,65 @@ bool font6_subset_one(QPDF& qpdf, QPDFObjectHandle dict,
                 }
             }
         }
+        savedBytes = saving;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+/// L1: Subsettet ein von mehreren Type0/CIDFontType2-Dicts GETEILTES /FontFile2
+/// einmalig über die Vereinigung aller benötigten GIDs (HB_SUBSET_FLAGS_RETAIN_GIDS).
+bool font6_subset_shared_cid(QPDF& qpdf, QPDFObjectHandle file,
+                             std::vector<QPDFObjectHandle> const& descriptors,
+                             std::set<unsigned> const& unionGids,
+                             long long threshold, long long& savedBytes,
+                             bool mutate = true,
+                             long long* originalProgramBytes = nullptr)
+{
+    if (originalProgramBytes) { *originalProgramBytes = 0; }
+    try {
+        if (!file.isStream() || unionGids.empty() || descriptors.empty()) {
+            return false;
+        }
+        std::string program;
+        if (!font5_stream_bytes(file, program)) { return false; }
+        if (program.size() < 12) { return false; }
+        if (originalProgramBytes) {
+            *originalProgramBytes = static_cast<long long>(program.size());
+        }
+        uint32_t version =
+            (static_cast<uint32_t>(static_cast<unsigned char>(program[0])) << 24)
+            | (static_cast<uint32_t>(static_cast<unsigned char>(program[1])) << 16)
+            | (static_cast<uint32_t>(static_cast<unsigned char>(program[2])) << 8)
+            | static_cast<uint32_t>(static_cast<unsigned char>(program[3]));
+        if (version != 0x00010000u && version != 0x74727565u /*'true'*/) {
+            return false;
+        }
+        std::set<unsigned> emptyUnicodes;
+        std::string subset;
+        if (!font6_run_subset(program, emptyUnicodes, unionGids,
+                              /*retainGids=*/true, subset)) {
+            return false;
+        }
+        if (subset.size() >= program.size()) { return false; }
+        long long saving = static_cast<long long>(program.size())
+            - static_cast<long long>(subset.size());
+        if (saving < threshold) { return false; }
+
+        if (mutate) {
+            std::string content(subset);
+            QPDFObjectHandle newFile = qpdf.newStream(content);
+            newFile.getDict().replaceKey(
+                "/Length1", QPDFObjectHandle::newInteger(
+                    static_cast<long long>(subset.size())));
+            QPDFObjectHandle indirect = qpdf.makeIndirectObject(newFile);
+            for (auto desc : descriptors) {
+                if (desc.isDictionary()) {
+                    desc.replaceKey("/FontFile2", indirect);
+                    if (desc.hasKey("/CIDSet")) { desc.removeKey("/CIDSet"); }
+                }
+            }
         }
         savedBytes = saving;
         return true;
@@ -9369,31 +9930,172 @@ namespace {
 /// Schutz, Nachfolger-Menge und die Benutzung aus dem Content. Rückgabe
 /// false = verschlüsseltes Dokument – alle Eintritte laufen dann leer.
 struct font6_context {
-    std::map<QPDFObjGen, QPDFObjectHandle> fontDicts;   // nur indirekte
+    std::map<QPDFObjGen, QPDFObjectHandle> fontDicts;   // nur indirekte erreichbare
     std::map<QPDFObjGen, int> fileRefs;
-    std::set<QPDFObjGen> protectedFonts;                // /AcroForm/DR
+    std::map<QPDFObjGen, std::vector<QPDFObjGen>> fileReferrers;
+    std::set<QPDFObjGen> protectedFonts;                // /AcroForm/DR, /DA, /AP
     std::set<QPDFObjGen> descendants;
+    std::set<QPDFObjGen> reachable;
     font6_usage usage;
 };
+
+/// Schützt alle indirekten Fonts in einem /Resources-Dict (inkl. verschachtelter
+/// Form-XObjects unter /XObject, z. B. aus /AP-Streams).
+void font6_protect_resources_fonts(QPDFObjectHandle const& res,
+                                   std::set<QPDFObjGen>& protectedFonts,
+                                   std::set<QPDFObjGen>& seenForms,
+                                   int depth = 0)
+{
+    if (depth > 8 || res.isNull() || !res.isDictionary()) { return; }
+    QPDFObjectHandle fm = res.getKey("/Font");
+    if (fm.isDictionary()) {
+        std::set<std::string> const keys = fm.getKeys();
+        for (auto const& name : keys) {
+            QPDFObjectHandle value = fm.getKey(name);
+            if (value.isIndirect()) {
+                protectedFonts.insert(value.getObjGen());
+            }
+        }
+    }
+    QPDFObjectHandle xobjs = res.getKey("/XObject");
+    if (xobjs.isDictionary()) {
+        std::set<std::string> const xkeys = xobjs.getKeys();
+        for (auto const& name : xkeys) {
+            QPDFObjectHandle xo = xobjs.getKey(name);
+            if (!xo.isStream()) { continue; }
+            if (xo.isIndirect() && !seenForms.insert(xo.getObjGen()).second) {
+                continue;
+            }
+            QPDFObjectHandle st = dict_of(xo).getKey("/Subtype");
+            if (st.isName() && st.getName() == "/Form") {
+                font6_protect_resources_fonts(
+                    dict_of(xo).getKey("/Resources"),
+                    protectedFonts, seenForms, depth + 1);
+            }
+        }
+    }
+}
+
+/// Extrahiert Font-Ressourcennamen aus einem /DA-String (z. B. "/Helv 0 Tf 0 g").
+void font6_extract_da_font_names(std::string const& da,
+                                 std::set<std::string>& outNames)
+{
+    size_t i = 0, n = da.size();
+    std::string lastName;
+    while (i < n) {
+        unsigned char ch = static_cast<unsigned char>(da[i]);
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == 0) {
+            ++i; continue;
+        }
+        if (ch == '/') {
+            size_t start = ++i;
+            while (i < n) {
+                unsigned char c = static_cast<unsigned char>(da[i]);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == 0
+                    || c == '/' || c == '(' || c == ')' || c == '<' || c == '>'
+                    || c == '[' || c == ']' || c == '{' || c == '}' || c == '%') {
+                    break;
+                }
+                ++i;
+            }
+            lastName = "/" + pdf_name_decode(da.substr(start, i - start));
+            continue;
+        }
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+            size_t start = i;
+            while (i < n && ((da[i] >= 'A' && da[i] <= 'Z')
+                             || (da[i] >= 'a' && da[i] <= 'z')
+                             || (da[i] >= '0' && da[i] <= '9'))) {
+                ++i;
+            }
+            if (da.substr(start, i - start) == "Tf" && !lastName.empty()) {
+                outNames.insert(lastName);
+            }
+            continue;
+        }
+        ++i;
+    }
+}
 
 bool font6_build_context(pdfcore_document_t *doc, font6_context& ctx)
 {
     if (doc->qpdf.getTrailer().hasKey("/Encrypt")) { return false; }
 
-    std::vector<QPDFObjectHandle> objects = doc->qpdf.getAllObjects();
+    // Erreichbarkeit ab Trailer bestimmen, damit verwaiste Duplikat-Fonts nach
+    // L2-Dedup/Font-Audit nicht mehr als Referenten eines geteilten FontFile2 zählen.
+    {
+        std::vector<QPDFObjectHandle> work{doc->qpdf.getTrailer()};
+        while (!work.empty()) {
+            QPDFObjectHandle o = work.back();
+            work.pop_back();
+            if (o.isIndirect() && !ctx.reachable.insert(o.getObjGen()).second) {
+                continue;
+            }
+            // Direct font dictionaries have no stable identity for the usage
+            // map and may alias the program of an indirect font. Do not subset
+            // any program if such a consumer is reachable.
+            if (o.isDictionary() && !o.isIndirect() && font5_is_font_dict(o)) {
+                ctx.usage.complete = false;
+            }
+            if (o.isArray()) {
+                for (auto const& item : o.getArrayAsVector()) { work.push_back(item); }
+            } else if (o.isDictionary() || o.isStream()) {
+                QPDFObjectHandle d = o.isStream() ? o.getDict() : o;
+                std::set<std::string> const keys = d.getKeys();
+                for (auto const& k : keys) { work.push_back(d.getKey(k)); }
+            }
+        }
+    }
 
+    std::vector<QPDFObjectHandle> objects = doc->qpdf.getAllObjects();
+    std::set<QPDFObjGen> protectedFormSeen;
+    std::set<std::string> daFontNames;
+
+    // 1. /AcroForm: /DR/Font, /DA sowie rekursiv alle /Fields (inkl. /Kids, /DR,
+    //    /DA und /AP-Streams) schützen und /AP-Benutzung erfassen.
+    //    Text-/Choice-Felder sind editierbar: ihre Werte können Zeichen
+    //    erzeugen, die im momentanen Content nicht vorkommen.
+    std::vector<QPDFObjectHandle> extraApAnnots;
     {
         QPDFObjectHandle acro = doc->qpdf.getRoot().getKey("/AcroForm");
         if (acro.isDictionary()) {
-            QPDFObjectHandle dr = acro.getKey("/DR");
-            if (dr.isDictionary()) {
-                QPDFObjectHandle fm = dr.getKey("/Font");
-                if (fm.isDictionary()) {
-                    std::set<std::string> const keys = fm.getKeys();
-                    for (auto const& name : keys) {
-                        QPDFObjectHandle value = fm.getKey(name);
-                        if (value.isIndirect()) {
-                            ctx.protectedFonts.insert(value.getObjGen());
+            font6_protect_resources_fonts(acro.getKey("/DR"),
+                                          ctx.protectedFonts, protectedFormSeen);
+            QPDFObjectHandle da = acro.getKey("/DA");
+            if (da.isString()) {
+                font6_extract_da_font_names(da.getStringValue(), daFontNames);
+            }
+            QPDFObjectHandle fields = acro.getKey("/Fields");
+            if (fields.isArray()) {
+                std::vector<QPDFObjectHandle> fwork = fields.getArrayAsVector();
+                std::set<QPDFObjGen> seenFields;
+                while (!fwork.empty()) {
+                    QPDFObjectHandle f = fwork.back();
+                    fwork.pop_back();
+                    if (!f.isDictionary()) { continue; }
+                    if (f.isIndirect() && !seenFields.insert(f.getObjGen()).second) {
+                        continue;
+                    }
+                    font6_protect_resources_fonts(f.getKey("/DR"),
+                                                  ctx.protectedFonts, protectedFormSeen);
+                    QPDFObjectHandle fda = f.getKey("/DA");
+                    if (fda.isString()) {
+                        font6_extract_da_font_names(fda.getStringValue(), daFontNames);
+                    }
+                    // A field can inherit /FT from its parent; protect its
+                    // fonts via every /DA resource and appearance below.
+                    if (f.getKey("/DA").isString() && f.hasKey("/DR")) {
+                        font6_protect_resources_fonts(f.getKey("/DR"),
+                                                      ctx.protectedFonts,
+                                                      protectedFormSeen);
+                    }
+                    if (f.hasKey("/AP")) {
+                        extraApAnnots.push_back(f);
+                    }
+                    QPDFObjectHandle kids = f.getKey("/Kids");
+                    if (kids.isArray()) {
+                        for (auto const& k : kids.getArrayAsVector()) {
+                            fwork.push_back(k);
                         }
                     }
                 }
@@ -9402,6 +10104,7 @@ bool font6_build_context(pdfcore_document_t *doc, font6_context& ctx)
     }
 
     for (auto const& obj : objects) {
+        if (obj.isIndirect() && !ctx.reachable.count(obj.getObjGen())) { continue; }
         if (!font5_is_font_dict(obj)) { continue; }
         QPDFObjectHandle subtype = obj.getKey("/Subtype");
         bool isType0 = subtype.isName() && subtype.getName() == "/Type0";
@@ -9423,16 +10126,71 @@ bool font6_build_context(pdfcore_document_t *doc, font6_context& ctx)
     // Nachfolger-Menge vollständig – sonst zählt ein CIDFontType2, der
     // zufällig vor seinem Type0-Dict liegt, sein Programm doppelt und
     // der Teilungs-Schutz sperrt fälschlich (auftragsabhängig).
-    for (auto const& obj : objects) {
-        if (!font5_is_font_dict(obj)) { continue; }
-        if (ctx.descendants.count(obj.getObjGen())) { continue; }
+    for (auto const& entry : ctx.fontDicts) {
+        QPDFObjGen og = entry.first;
+        QPDFObjectHandle const& obj = entry.second;
+        if (ctx.descendants.count(og)) { continue; }
         QPDFObjectHandle file = font5_file_stream(obj);
-        if (!file.isNull()) {
-            ctx.fileRefs[file.getObjGen()] += 1;
+        if (file.isStream() && !file.isIndirect()) {
+            ctx.protectedFonts.insert(og); // stream dict may alias this object
+        }
+        if (!file.isNull() && file.isIndirect()) {
+            QPDFObjGen fog = file.getObjGen();
+            ctx.fileRefs[fog] += 1;
+            ctx.fileReferrers[fog].push_back(og);
         }
     }
 
-    // Benutzung ermitteln (Seiten, Annotations-Appearances, Type3-CharProcs).
+    auto scanAnnotAP = [&](QPDFObjectHandle const& annot,
+                           QPDFObjectHandle const& fallbackResources,
+                           int pageIndex) {
+        if (!annot.isDictionary()) { return; }
+        font6_protect_resources_fonts(annot.getKey("/DR"),
+                                      ctx.protectedFonts, protectedFormSeen);
+        QPDFObjectHandle ada = annot.getKey("/DA");
+        if (ada.isString()) {
+            font6_extract_da_font_names(ada.getStringValue(), daFontNames);
+        }
+        QPDFObjectHandle ap = annot.getKey("/AP");
+        if (!ap.isDictionary()) { return; }
+        for (char const* key : { "/N", "/D", "/R" }) {
+            QPDFObjectHandle appearance = ap.getKey(key);
+            std::vector<QPDFObjectHandle> streams;
+            if (appearance.isStream()) {
+                streams.push_back(appearance);
+            } else if (appearance.isArray()) {
+                for (auto const& item : appearance.getArrayAsVector()) {
+                    if (item.isStream()) { streams.push_back(item); }
+                }
+            } else if (appearance.isDictionary()) {
+                // Masterplan D6: Zustands-Appearances (/N << /On … /Off … >>).
+                std::set<std::string> const states = appearance.getKeys();
+                for (auto const& state : states) {
+                    QPDFObjectHandle item = appearance.getKey(state);
+                    if (item.isStream()) { streams.push_back(item); }
+                }
+            }
+            for (auto const& stream : streams) {
+                if (stream.isIndirect()) {
+                    ctx.usage.visitedFormStreams.insert(stream.getObjGen());
+                }
+                QPDFObjectHandle own = dict_of(stream).getKey("/Resources");
+                if (!own.isNull() && !own.isDictionary()) {
+                    own = QPDFObjectHandle::newNull();
+                }
+                if (own.isNull()) { own = fallbackResources; }
+                // Masterplan D6: Schriften einer Appearance (inkl. verschachtelter
+                // Formen) werden nie subsettet – Viewer regenerieren Appearances.
+                font6_protect_resources_fonts(own, ctx.protectedFonts,
+                                              protectedFormSeen);
+                std::vector<QPDFObjectHandle> one = { stream };
+                font6_walk_consumer(one, own, ctx.usage, 1, pageIndex);
+            }
+        }
+    };
+
+    // Benutzung ermitteln (Seiten, Annotations-Appearances, AcroForm-Felder,
+    // Tiling-Patterns, ExtGState-SMask-Gruppen, Type3-CharProcs, übrige Formen).
     std::vector<QPDFObjectHandle> type3Queue;
     {
         std::vector<QPDFPageObjectHelper> pages =
@@ -9449,65 +10207,70 @@ bool font6_build_context(pdfcore_document_t *doc, font6_context& ctx)
             QPDFObjectHandle annots = page.getKey("/Annots");
             if (annots.isArray()) {
                 for (auto const& annot : annots.getArrayAsVector()) {
-                    if (!annot.isDictionary()) { continue; }
-                    QPDFObjectHandle ap = annot.getKey("/AP");
-                    if (!ap.isDictionary()) { continue; }
-                    for (char const* key : { "/N", "/D", "/R" }) {
-                        QPDFObjectHandle appearance = ap.getKey(key);
-                        std::vector<QPDFObjectHandle> streams;
-                        if (appearance.isStream()) {
-                            streams.push_back(appearance);
-                        } else if (appearance.isArray()) {
-                            for (auto const& item :
-                                 appearance.getArrayAsVector()) {
-                                if (item.isStream()) { streams.push_back(item); }
-                            }
-                        } else if (appearance.isDictionary()) {
-                            // Masterplan D6: Zustands-Appearances
-                            // (Kontrollkästchen: /N << /On … /Off … >>) –
-                            // vorher übersprungen.
-                            for (auto const& state : appearance.getKeys()) {
-                                QPDFObjectHandle item = appearance.getKey(state);
-                                if (item.isStream()) { streams.push_back(item); }
-                            }
-                        }
-                        for (auto const& stream : streams) {
-                            QPDFObjectHandle own =
-                                dict_of(stream).getKey("/Resources");
-                            if (!own.isNull() && !own.isDictionary()) {
-                                own = QPDFObjectHandle::newNull();
-                            }
-                            if (own.isNull()) { own = resources; }
-                            // Masterplan D6: Schriften einer Appearance werden
-                            // nie subsettet – ein Viewer regeneriert
-                            // Appearances mit Zeichen, die heute nicht im
-                            // Stream stehen (Feldwerte, Zustände).
-                            QPDFObjectHandle fm = own.isDictionary()
-                                ? own.getKey("/Font") : QPDFObjectHandle::newNull();
-                            if (fm.isDictionary()) {
-                                for (auto const& name : fm.getKeys()) {
-                                    QPDFObjectHandle value = fm.getKey(name);
-                                    if (value.isIndirect()) {
-                                        ctx.protectedFonts.insert(value.getObjGen());
-                                    }
-                                }
-                            }
-                            std::vector<QPDFObjectHandle> one = { stream };
-                            font6_walk_consumer(one, own, ctx.usage, 1,
-                                                pageIndex);
-                        }
-                    }
+                    scanAnnotAP(annot, resources, pageIndex);
                 }
             }
             ++pageIndex;
         }
-        // Type3-CharProcs: ihr Content kann ANDERE Fonts nutzen – die
-        // Benutzung zählt mit; die Type3-Fonts selbst bleiben unangetastet.
+        // AcroForm-Felder (auch falls ein Feld nicht in /Page/Annots hängt).
+        for (auto const& field : extraApAnnots) {
+            scanAnnotAP(field, QPDFObjectHandle::newNull(), -1);
+        }
+        // Falls /DA-Strings Namen nennen, auch passende Einträge in Seiten-/Resources
+        // schützen (zusätzlich zu /AcroForm/DR und Feld-/DR).
+        if (!daFontNames.empty()) {
+            for (auto const& ph : pages) {
+                QPDFObjectHandle res = font5_inherited_resources(ph.getObjectHandle());
+                if (!res.isDictionary()) { continue; }
+                QPDFObjectHandle fm = res.getKey("/Font");
+                if (!fm.isDictionary()) { continue; }
+                for (auto const& dn : daFontNames) {
+                    QPDFObjectHandle fv = fm.getKey(dn);
+                    if (fv.isIndirect()) {
+                        ctx.protectedFonts.insert(fv.getObjGen());
+                    }
+                }
+            }
+        }
+        // Tiling-Patterns (/PatternType 1), ExtGState-/SMask-/G-Gruppen und
+        // Type3-CharProcs über alle erreichbaren Objekte erfassen.
         for (auto const& obj : objects) {
-            if (!font5_is_font_dict(obj)) { continue; }
-            QPDFObjectHandle subtype = obj.getKey("/Subtype");
-            if (subtype.isName() && subtype.getName() == "/Type3") {
-                type3Queue.push_back(obj);
+            if (obj.isIndirect() && !ctx.reachable.count(obj.getObjGen())) { continue; }
+            if (obj.isStream()) {
+                QPDFObjectHandle d = obj.getDict();
+                QPDFObjectHandle pt = d.getKey("/PatternType");
+                if (pt.isInteger() && pt.getIntValue() == 1) {
+                    QPDFObjectHandle pres = d.getKey("/Resources");
+                    if (!pres.isNull() && !pres.isDictionary()) {
+                        pres = QPDFObjectHandle::newNull();
+                    }
+                    std::vector<QPDFObjectHandle> one = { obj };
+                    font6_walk_consumer(one, pres, ctx.usage, 1);
+                }
+                continue;
+            }
+            if (!obj.isDictionary()) { continue; }
+            if (font5_is_font_dict(obj)) {
+                QPDFObjectHandle subtype = obj.getKey("/Subtype");
+                if (subtype.isName() && subtype.getName() == "/Type3") {
+                    type3Queue.push_back(obj);
+                }
+            }
+            // /ExtGState /SMask << /G <Form> >>
+            QPDFObjectHandle smask = obj.getKey("/SMask");
+            if (smask.isDictionary()) {
+                QPDFObjectHandle g = smask.getKey("/G");
+                if (g.isStream()) {
+                    if (g.isIndirect()) {
+                        ctx.usage.visitedFormStreams.insert(g.getObjGen());
+                    }
+                    QPDFObjectHandle gres = dict_of(g).getKey("/Resources");
+                    if (!gres.isNull() && !gres.isDictionary()) {
+                        gres = QPDFObjectHandle::newNull();
+                    }
+                    std::vector<QPDFObjectHandle> one = { g };
+                    font6_walk_consumer(one, gres, ctx.usage, 1);
+                }
             }
         }
         while (!type3Queue.empty()) {
@@ -9528,8 +10291,92 @@ bool font6_build_context(pdfcore_document_t *doc, font6_context& ctx)
             }
             font6_walk_consumer(charProcs, res, ctx.usage, 1);
         }
+        // Sicherheitsnetz: Alle übrigen erreichbaren Form-XObjects mit eigenen
+        // /Resources ebenfalls scannen (kann nur benutzte Glyphen ergänzen).
+        for (auto const& obj : objects) {
+            if (!obj.isStream() || !obj.isIndirect()) { continue; }
+            QPDFObjGen og = obj.getObjGen();
+            if (!ctx.reachable.count(og)) { continue; }
+            if (ctx.usage.visitedFormStreams.count(og)) { continue; }
+            QPDFObjectHandle d = obj.getDict();
+            QPDFObjectHandle st = d.getKey("/Subtype");
+            if (!st.isName() || st.getName() != "/Form") { continue; }
+            QPDFObjectHandle fres = d.getKey("/Resources");
+            if (fres.isDictionary()) {
+                ctx.usage.visitedFormStreams.insert(og);
+                std::vector<QPDFObjectHandle> one = { obj };
+                font6_walk_consumer(one, fres, ctx.usage, 1);
+            }
+        }
+    }
+    for (auto const& entry : ctx.fontDicts) {
+        auto kids = entry.second.getKey("/DescendantFonts");
+        if (!kids.isArray()) { continue; }
+        for (auto const& kid : kids.getArrayAsVector()) {
+            if (kid.isIndirect() && ctx.protectedFonts.count(kid.getObjGen())) {
+                ctx.protectedFonts.insert(entry.first);
+            }
+        }
+    }
+    if (!ctx.usage.complete) {
+        for (auto const& entry : ctx.fontDicts) {
+            ctx.usage.unscannable.insert(entry.first);
+        }
     }
     return true;
+}
+
+/// Codes/CIDs EINES Font-Dicts aus der ermittelten Benutzung.
+std::set<unsigned> font6_used_codes(font6_context const& ctx, QPDFObjGen og)
+{
+    auto it = ctx.usage.codes.find(og);
+    return it != ctx.usage.codes.end() ? it->second : std::set<unsigned>();
+}
+
+/// L1: Prüft, ob ein geteiltes /FontFile2 ausschließlich von sicheren,
+/// vollständig scanbaren Type0/CIDFontType2-Fonts genutzt wird, und bildet die
+/// Vereinigung aller benötigten GIDs sowie die Liste ihrer /FontDescriptors.
+bool font6_shared_cid_group(font6_context const& ctx, QPDFObjGen fileOg,
+                            std::set<unsigned>& outUnionGids,
+                            std::vector<QPDFObjectHandle>& outDescriptors,
+                            QPDFObjectHandle& outFile)
+{
+    outUnionGids.clear();
+    outDescriptors.clear();
+    if (lever_disabled("PDFTOOLS_DISABLE_L1")) { return false; }
+    auto rit = ctx.fileReferrers.find(fileOg);
+    if (rit == ctx.fileReferrers.end() || rit->second.size() < 2) { return false; }
+
+    bool anyUsed = false;
+    std::set<QPDFObjGen> seenDescs;
+    for (auto const& refOg : rit->second) {
+        if (ctx.protectedFonts.count(refOg) != 0) { return false; }
+        if (ctx.usage.unscannable.count(refOg) != 0) { return false; }
+        auto dit = ctx.fontDicts.find(refOg);
+        if (dit == ctx.fontDicts.end()) { return false; }
+        QPDFObjectHandle const& fdict = dit->second;
+        std::set<unsigned> used = font6_used_codes(ctx, refOg);
+        if (!used.empty()) { anyUsed = true; }
+        QPDFObjectHandle desc, descriptor, fstream;
+        std::set<unsigned> gids;
+        if (!font6_resolve_cid_font(fdict, used, /*allowCidMapStream=*/true,
+                                    desc, descriptor, fstream, gids)) {
+            return false;
+        }
+        if (!fstream.isIndirect() || fstream.getObjGen() != fileOg) {
+            return false;
+        }
+        outFile = fstream;
+        outUnionGids.insert(gids.begin(), gids.end());
+        if (descriptor.isIndirect()) {
+            if (seenDescs.insert(descriptor.getObjGen()).second) {
+                outDescriptors.push_back(descriptor);
+            }
+        } else {
+            outDescriptors.push_back(descriptor);
+        }
+    }
+    return anyUsed && !outUnionGids.empty() && !outDescriptors.empty();
 }
 
 /// 安全-Klassifikation EINES Font-Dicts: 0 = subsetting-safe, sonst der
@@ -9542,21 +10389,22 @@ int font6_classify(font6_context const& ctx, QPDFObjGen og,
     if (ctx.protectedFonts.count(og) != 0) { return 2; }
     if (ctx.descendants.count(og) != 0) { return 3; }
     if (ctx.usage.unscannable.count(og) != 0) { return 5; }
-    // Geteilte Fontprogramme bleiben ganz: Ein Subset basiert auf der
-    // Benutzung EINES Dicts; ein zweiter Nutzer bräche.
+    // Geteilte Fontprogramme bleiben ganz – außer L1 kann sie sicher als
+    // gemeinsame CIDFontType2-Gruppe über die GID-Vereinigung subsetten.
     QPDFObjectHandle file = font5_file_stream(dict);
-    if (!file.isNull()) {
-        auto fit = ctx.fileRefs.find(file.getObjGen());
-        if (fit != ctx.fileRefs.end() && fit->second > 1) { return 4; }
+    if (!file.isNull() && file.isIndirect()) {
+        QPDFObjGen fog = file.getObjGen();
+        auto fit = ctx.fileRefs.find(fog);
+        if (fit != ctx.fileRefs.end() && fit->second > 1) {
+            std::set<unsigned> unionGids;
+            std::vector<QPDFObjectHandle> descs;
+            QPDFObjectHandle fhandle;
+            if (!font6_shared_cid_group(ctx, fog, unionGids, descs, fhandle)) {
+                return 4;
+            }
+        }
     }
     return 0;
-}
-
-/// Codes/CIDs EINES Font-Dicts aus der ermittelten Benutzung.
-std::set<unsigned> font6_used_codes(font6_context const& ctx, QPDFObjGen og)
-{
-    auto it = ctx.usage.codes.find(og);
-    return it != ctx.usage.codes.end() ? it->second : std::set<unsigned>();
 }
 
 } // namespace
@@ -9579,10 +10427,33 @@ int pdfcore_font_subset(pdfcore_document_t *doc,
         int subsetted = 0;
         int kept = 0;
         long long savedBytes = 0;
+        std::set<QPDFObjGen> processedSharedFonts;
         for (auto const& entry : ctx.fontDicts) {
             QPDFObjGen og = entry.first;
             QPDFObjectHandle dict = entry.second;
+            if (processedSharedFonts.count(og)) { ++subsetted; continue; }
             if (font6_classify(ctx, og, dict) != 0) { ++kept; continue; }
+            QPDFObjectHandle file = font5_file_stream(dict);
+            if (!file.isNull() && file.isIndirect()
+                && ctx.fileRefs[file.getObjGen()] > 1) {
+                QPDFObjGen fog = file.getObjGen();
+                std::set<unsigned> unionGids;
+                std::vector<QPDFObjectHandle> descs;
+                QPDFObjectHandle fhandle;
+                long long saved = 0;
+                if (font6_shared_cid_group(ctx, fog, unionGids, descs, fhandle)
+                    && font6_subset_shared_cid(doc->qpdf, fhandle, descs,
+                                               unionGids,
+                                               min_bytes_saved_threshold, saved)) {
+                    processedSharedFonts.insert(ctx.fileReferrers[fog].begin(),
+                                                ctx.fileReferrers[fog].end());
+                    ++subsetted;
+                    savedBytes += saved;
+                } else {
+                    ++kept;
+                }
+                continue;
+            }
             long long saved = 0;
             if (font6_subset_one(doc->qpdf, dict,
                                  font6_used_codes(ctx, og),
@@ -9642,6 +10513,11 @@ int pdfcore_font_subset_candidates(pdfcore_document_t *doc,
             item.generation = og.getGen();
 
             int reason = font6_classify(ctx, og, dict);
+            auto plannedFile = font5_file_stream(dict);
+            if (reason == 0 && plannedFile.isIndirect()
+                && ctx.fileRefs[plannedFile.getObjGen()] > 1) {
+                reason = 4; // no independent per-font rollback for a shared group
+            }
             item.reason_code = reason;
             item.subsettable = 0;
             item.estimated_bytes_saved = 0;
@@ -9654,10 +10530,28 @@ int pdfcore_font_subset_candidates(pdfcore_document_t *doc,
                 // (Finding 11 – derselbe Code plant und fährt).
                 long long saved = 0;
                 long long original = 0;
-                if (font6_subset_one(doc->qpdf, dict,
-                                     font6_used_codes(ctx, og),
-                                     min_bytes_saved_threshold, saved,
-                                     /*mutate=*/false, &original)) {
+                bool ok = false;
+                QPDFObjectHandle file = font5_file_stream(dict);
+                if (!file.isNull() && file.isIndirect()
+                    && ctx.fileRefs[file.getObjGen()] > 1) {
+                    std::set<unsigned> unionGids;
+                    std::vector<QPDFObjectHandle> descs;
+                    QPDFObjectHandle fhandle;
+                    if (font6_shared_cid_group(ctx, file.getObjGen(),
+                                               unionGids, descs, fhandle)) {
+                        ok = font6_subset_shared_cid(doc->qpdf, fhandle, descs,
+                                                     unionGids,
+                                                     min_bytes_saved_threshold,
+                                                     saved, /*mutate=*/false,
+                                                     &original);
+                    }
+                } else {
+                    ok = font6_subset_one(doc->qpdf, dict,
+                                          font6_used_codes(ctx, og),
+                                          min_bytes_saved_threshold, saved,
+                                          /*mutate=*/false, &original);
+                }
+                if (ok) {
                     item.subsettable = 1;
                     item.reason_code = 0;
                     item.estimated_bytes_saved = saved;
@@ -9738,24 +10632,53 @@ int pdfcore_font_subset_selected(pdfcore_document_t *doc,
         int subsetted = 0;
         int kept = 0;
         long long savedBytes = 0;
+        std::set<QPDFObjGen> processedSharedFonts;
+        std::set<QPDFObjGen> selectedFonts;
+        for (int i = 0; i < count; ++i) {
+            selectedFonts.insert(QPDFObjGen(obj_numbers[i], generations[i]));
+        }
         for (int i = 0; i < count; ++i) {
             QPDFObjGen og(obj_numbers[i], generations[i]);
+            if (processedSharedFonts.count(og)) { ++subsetted; continue; }
             auto it = ctx.fontDicts.find(og);
             QPDFObjectHandle dict;
             if (it != ctx.fontDicts.end()) {
                 dict = it->second;
             } else {
                 // Objektidentität ist gedriftet (Dedup/Font-Merge zwischen
-                // Planung und Ausführung) oder nie existiert: nur anfassen,
-                // wenn das Objekt JETZT ein Font-Dict ist – sonst konservativ
-                // behalten. Wurde das Dict woanders hin gemergt, sitzt dort
-                // ein identisches Programm; der Verlust ist die Ersparnis,
-                // niemals die Korrektheit.
-                dict = doc->qpdf.getObjectByObjGen(
-                    QPDFObjGen(obj_numbers[i], generations[i]));
+                // Planung und Ausführung) oder verwaist: wenn das Font-Dict
+                // bereits von Dedup/Font-Audit eliminiert wurde (nicht mehr
+                // erreichbar), zählt es im Batch nicht als Fehler.
+                dict = doc->qpdf.getObjectByObjGen(og);
                 if (!font5_is_font_dict(dict)) { ++kept; continue; }
+                if (!ctx.reachable.count(og)) { ++subsetted; continue; }
             }
             if (font6_classify(ctx, og, dict) != 0) { ++kept; continue; }
+            QPDFObjectHandle file = font5_file_stream(dict);
+            if (!file.isNull() && file.isIndirect()
+                && ctx.fileRefs[file.getObjGen()] > 1) {
+                QPDFObjGen fog = file.getObjGen();
+                bool allSelected = true;
+                for (auto const& ref : ctx.fileReferrers[fog]) {
+                    if (!selectedFonts.count(ref)) { allSelected = false; break; }
+                }
+                if (!allSelected) { ++kept; continue; }
+                std::set<unsigned> unionGids;
+                std::vector<QPDFObjectHandle> descs;
+                QPDFObjectHandle fhandle;
+                long long saved = 0;
+                if (font6_shared_cid_group(ctx, fog, unionGids, descs, fhandle)
+                    && font6_subset_shared_cid(doc->qpdf, fhandle, descs,
+                                               unionGids, 0, saved)) {
+                    processedSharedFonts.insert(ctx.fileReferrers[fog].begin(),
+                                                ctx.fileReferrers[fog].end());
+                    ++subsetted;
+                    savedBytes += saved;
+                } else {
+                    ++kept;
+                }
+                continue;
+            }
             long long saved = 0;
             // Schwellwert 0: Die Aktivierungspolitik (§14.3) hat der Plan
             // bereits entschieden; hier zählt nur noch der Never-Grow-Schutz

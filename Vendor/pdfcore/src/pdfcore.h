@@ -544,9 +544,9 @@ int pdfcore_font_audit(pdfcore_document_t *doc,
  *         /W unnummeriert gültig bleibt.
  *
  *   Behalten (nie subsettet): Type3, FontFile (Type1) und FontFile3
- *   (Type1C/CIDFontType0C/OpenType), nicht eingebettete Fonts, geteilte
- *   Fontprogramme (ein FontFile-Objekt, auf das >1 Font-Dict zeigt),
- *   /AcroForm/DR-Fonts, Fonts mit /CIDToGIDMap-Strom, Fonts mit
+ *   (Type1C/CIDFontType0C/OpenType), nicht eingebettete Fonts, unsichere
+ *   geteilte Programme (sichere vollstaendige Gruppen nutzen die GID-Union),
+ *   /AcroForm/DR- und AP-Fonts, Fonts mit unlesbarer CIDToGIDMap, Fonts mit
  *   unscanbarem Content, Fonts ohne ermittelbare Benutzung, Fonts deren
  *   Subset nicht kleiner wäre, und korrupte Programme (hb verwirft sie).
  *
@@ -557,6 +557,8 @@ int pdfcore_font_audit(pdfcore_document_t *doc,
  * wird auf benutzte CIDs eingedampft. FontFile2 wird durch den Subset
  * ersetzt (/Length1 neu geschrieben).
  *
+ * Die Strukturpruefung ersetzt keinen Rastervergleich: Aufrufer muessen
+ * exakte Bild-/Textpruefung und Rollback vorsehen (wie FontOptimizer).
  * Nach allen Mutationen läuft intern eine Strukturprüfung (pdfcore_check) –
  * scheitert sie, wird PDFCORE_ERR_CHECK_FAILED gemeldet und der Aufrufer
  * verwirft den Pass (Rollback über den Zustand davor).
@@ -579,15 +581,16 @@ int pdfcore_font_subset(pdfcore_document_t *doc,
  * Drei Eintritte auf EINER Basis (Inventar, Schutz, Benutzung – exakt die
  * Logik des Gesamtpasses oben, herausgezogen):
  *
- *   pdfcore_font_subset            – Gesamtpass (oben, unverändert).
+ *   pdfcore_font_subset            – Gesamtpass über alle sicheren Fonts.
  *   pdfcore_font_subset_candidates – TROCKENPLANUNG: je Font-Dict ein
  *       Kandidateneintrag; für jeden whitelist-geeigneten Font läuft die
  *       Subsetting-Planung VOLLSTÄNDIG (hb-subset inklusive), ohne das
  *       Dokument zu verändern (mutate=false) – die Ersparnisschätzung ist
  *       damit ehrlich, nicht heuristisch (Masterplan Finding 11).
- *   pdfcore_font_subset_selected   – subsettet NUR die genannten Objekte;
- *       verweigert der Kern konservativ (Schutz, Whitelist, geteiltes
- *       Programm, gedriftete Objektidentität), bleibt der Font stehen
+ *   pdfcore_font_subset_selected   – subsettet NUR die genannten sicheren
+ *       Fonts; ein geteiltes Programm nur, wenn ALLE seine Referenten in der
+ *       Auswahl stehen (die Kandidatenliste hält geteilte Gruppen konservativ
+ *       als reason 4 zurück, weil es keine atomare Gruppen-Rollback-ABI gibt)
  *       (kept). NEVER-BREAK: Strukturprüfung nach allen Mutationen.
  *
  * Kandidatenstruktur: Objektidentität, geschätzte Ersparnis, Größe des

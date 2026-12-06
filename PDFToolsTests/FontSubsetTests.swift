@@ -15,8 +15,8 @@ import PDFKit
 ///   5. Simulierte Snapshot-Abweichung verwirft das Subset; der Stand davor
 ///      wird unverändert ausgegeben.
 ///   6. Identity-H-CIDFonts laufen mit GID-treuer Nummerierung
-///      (RETAIN_GIDS), /W bleibt konsistent; /CIDToGIDMap-Ströme verhindern
-///      das Subsetting vollständig.
+///      (RETAIN_GIDS), /W bleibt konsistent; /CIDToGIDMap-Ströme werden
+///      über ihre CID→GID-Abbildung subsettet.
 ///
 /// Fixtures lesen macOS-Systemfonts zur Laufzeit (kein Font im Repo); auf
 /// Systemen ohne die Referenz-Fonts skippen die Tests graceful.
@@ -198,18 +198,30 @@ import PDFKit
         try doc.check()
     }
 
-    @Test(.hangGuard) func cidToGIDMapStromVerhindertSubsetting() throws {
+    @Test(.hangGuard) func cidToGIDMapStromWirdGidTreuSubsettet() throws {
         let url = try Self.requireFixture {
             try PDFFixtures.cidSubsetFontPDF(gidMapStream: true)
         }
         defer { try? FileManager.default.removeItem(at: url) }
+        let inputBytes = Compressor.fileSize(of: url)
+        let before = try PDFSemanticSnapshot.capture(url)
         let doc = try PDFCoreDocument(path: url.path)
         let stats = try doc.subsetFonts()
-        #expect(stats.subsettedFonts == 0,
-                Comment(rawValue: "Nicht-Identity-Map wurde subsettet: \(stats)"))
-        #expect(stats.keptFonts == 2,
-                "Type0-Dict und CIDFontType2-Nachfolger zählen als behalten")
-        try doc.check()
+        #expect(stats.subsettedFonts == 1,
+                Comment(rawValue: "CIDToGIDMap-Strom nicht subsettet: \(stats)"))
+        #expect(stats.keptFonts == 1,
+                "Der CIDFontType2-Nachfolger zählt als behalten")
+        #expect(stats.estimatedBytesSaved > 0)
+
+        let out = Self.tempURL("cid-map")
+        defer { try? FileManager.default.removeItem(at: out) }
+        try doc.save(to: out)
+        try PDFCoreDocument(path: out.path).check()
+        let after = try PDFSemanticSnapshot.capture(out)
+        #expect(after.pages.map(\.textFingerprint) == before.pages.map(\.textFingerprint))
+        let render = try RenderDifferential.compare(sourceURL: url, outputURL: out)
+        #expect(render.allSatisfy { $0.changedAreaRatio == 0 })
+        #expect(Compressor.fileSize(of: out) < inputBytes)
     }
 
     // MARK: 5 – Identity-H mit GID-Treue

@@ -1139,25 +1139,29 @@ enum PDFFixtures {
     }
 
     /// V2-8 (§14.7) – Zwei SEITEN mit je EINEM Form-XObject. Ohne
-    /// `/matrix`: identischer Content-Hash + identische (leere) /Resources
-    /// → der bestehende Dedup-Pass merger die Formen. Mit `/matrix`: die
-    /// Dicts tragen einen Schlüssel außerhalb der Vergleichs-Whitelist –
-    /// bewusst NICHT gemerged (Reference-/State-Semantik).
+    /// `/Matrix`: identischer Content + identisches Dict können teilen.
+    /// Identische Matrizen dürfen mergen, unterschiedliche bleiben getrennt.
     static func identicalFormXObjectsPDF(withMatrix: Bool = false,
+                                         distinctMatrices: Bool = false,
                                          name: String = "identical-forms")
         throws -> URL {
         var b = RawPDFBuilder()
         let pages = b.reserveNumber()
-        let matrix = withMatrix ? "/Matrix[1 0 0 1 0 0]" : ""
-        func formDict() -> String {
-            "/Type/XObject/Subtype/Form/BBox[0 0 100 100]"
+        func formDict(_ index: Int) -> String {
+            let matrix: String
+            if distinctMatrices {
+                matrix = "/Matrix[1 0 0 1 \(index * 100) 0]"
+            } else {
+                matrix = withMatrix ? "/Matrix[1 0 0 1 0 0]" : ""
+            }
+            return "/Type/XObject/Subtype/Form/BBox[0 0 100 100]"
                 + "/Resources<<>>\(matrix)"
         }
         let formBody = Data("0.5 g 20 20 60 60 re f\n".utf8)
         var pageNumbers: [Int] = []
         for index in 0..<2 {
             // Identischer Form-Inhalt, je Seite ein EIGENES Objekt.
-            let form = b.addStream(dictionary: formDict(), data: formBody)
+            let form = b.addStream(dictionary: formDict(index), data: formBody)
             let content = b.addStream(
                 dictionary: "",
                 content: "q 2 0 0 2 \(50 + index * 200) 400 cm /Form0 Do Q")
@@ -1396,7 +1400,7 @@ enum PDFFixtures {
     /// `gidMapStream`: CIDs im Content sind die ECHTEN GIDs (aus der cmap
     /// gelesen, CID==GID). Mit `gidMapStream`: CIDs 0…n-1 über einen
     /// /CIDToGIDMap-Strom auf die echten GIDs gemappt – nicht-Identity,
-    /// der Pass muss den Font komplett behalten. nil ohne Systemfont oder
+    /// der Pass muss die Glyphennummerierung erhalten. nil ohne Systemfont oder
     /// wenn eine GID nicht auflösbar ist.
     static func cidSubsetFontPDF(text: String = "ABC",
                                  gidMapStream: Bool = false,
