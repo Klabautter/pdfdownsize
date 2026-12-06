@@ -88,6 +88,33 @@ import PDFKit
                 "Minify darf kein Pixel ändern")
     }
 
+    /// The single-write path may pack /ObjStm and /XRef with libdeflate, but
+    /// catalog, page, outline and text facts must survive. Full structure-tree
+    /// equality is additionally checked on tagged corpus documents via QDF.
+    @Test(.hangGuard) func writerPackingErhaeltDieDokumentSemantik() throws {
+        let url = try PDFFixtures.nestedOutlinePDF()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let before = try PDFSemanticSnapshot.capture(url)
+
+        let doc = try PDFCoreDocument(path: url.path)
+        let out = Self.tempURL("writer-packing")
+        defer { try? FileManager.default.removeItem(at: out) }
+        try doc.save(to: out, options: PDFCoreSaveOptions(
+            objectStreamsGenerate: true,
+            recompressFlate: true,
+            compressionLevel: 9,
+            linearize: false))
+
+        let after = try PDFSemanticSnapshot.capture(out)
+        #expect(after.document.pageCount == before.document.pageCount)
+        #expect(after.navigation.outline == before.navigation.outline,
+                "Der Writer darf keine Outline-Einträge verlieren")
+        #expect(after.pages.map(\.textFingerprint) == before.pages.map(\.textFingerprint),
+                "Text und Seitenreihenfolge müssen byte-semantisch gleich bleiben")
+        #expect(PDFSemanticSnapshot.differences(before, after).isEmpty,
+                "Der gepackte Writer darf keine Semantik ändern")
+    }
+
     @Test(.hangGuard) func zweiterLaufIstFixpunkt() throws {
         // Minify(Minify(x)) == Minify(x) – kein iteratives Schrumpfen.
         let url = try Self.bloatedPagePDF()

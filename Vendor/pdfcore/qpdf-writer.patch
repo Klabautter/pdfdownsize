@@ -1,0 +1,41 @@
+--- a/libqpdf/QPDFWriter.cc
++++ b/libqpdf/QPDFWriter.cc
+@@ -5,6 +5,10 @@
+ #include <qpdf/MD5.hh>
+ #include <qpdf/Pl_AES_PDF.hh>
+ #include <qpdf/Pl_Flate.hh>
++
++// PDFdownsize: private, thread-local bridge scope; defaults are upstream.
++size_t pdfdownsize_structure_max_objects();
++bool pdfdownsize_pack_structure_stream(std::string&);
+ #include <qpdf/Pl_MD5.hh>
+ #include <qpdf/Pl_PNGFilter.hh>
+ #include <qpdf/Pl_RC4.hh>
+@@ -1962,7 +1966,7 @@
+         write(stream_buffer_pass1);
+         stream_buffer_pass1.clear();
+         stream_buffer_pass1.shrink_to_fit();
+-        if (compressed) {
++        if (compressed && !pdfdownsize_pack_structure_stream(stream_buffer_pass2)) {
+             stream_buffer_pass2 = pl::pipe<Pl_Flate>(stream_buffer_pass2, Pl_Flate::a_deflate);
+         }
+     }
+@@ -2226,7 +2230,8 @@
+     // This code doesn't do anything with /Extends.
+ 
+     auto eligible = objects.compressible_vector();
+-    size_t n_object_streams = (eligible.size() + 99U) / 100U;
++    size_t max_members = pdfdownsize_structure_max_objects();
++    size_t n_object_streams = (eligible.size() + max_members - 1) / max_members;
+ 
+     initializeTables(2U * n_object_streams);
+     if (n_object_streams == 0) {
+@@ -2715,7 +2720,7 @@
+ 
+     if (compressed) {
+         xref_data = pl::pipe<Pl_PNGFilter>(xref_data, Pl_PNGFilter::a_encode, esize);
+-        if (!skip_compression) {
++        if (!skip_compression && !pdfdownsize_pack_structure_stream(xref_data)) {
+             // Write the stream dictionary for compression but don't actually compress.  This
+             // helps us with computation of padding for pass 1 of linearization.
+             xref_data = pl::pipe<Pl_Flate>(xref_data, Pl_Flate::a_deflate);
