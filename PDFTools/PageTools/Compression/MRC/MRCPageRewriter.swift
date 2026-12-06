@@ -654,7 +654,7 @@ enum MRCPageRewriter {
             let scratch = try PDFCoreDocument(path: inputURL.path)
             guard competitor.action.objectID == resource.objectID else { return nil }
             switch competitor.action {
-            case .jpeg(let id, let target, _, let gray, _, _, _):
+            case .jpeg(let id, let target, _, let gray, _, _, _, _):
                 try scratch.replaceImage(objectID: id, jpegData: competitor.payload,
                                          newWidth: target.width, newHeight: target.height,
                                          grayscale: gray, decodeApplied: resource.hasDecodeArray)

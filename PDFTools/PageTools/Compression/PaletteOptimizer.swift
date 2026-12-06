@@ -198,7 +198,20 @@ enum PaletteOptimizer {
     /// Index-Tiebreak, Dithering links-nach-rechts ohne Serpentinen.
     /// Die Messung gegen `image` läuft hier (einzige Stelle mit beiden
     /// Rastern), damit Generator und Executor denselben Befund sehen.
-    static func encodeQuantized(_ image: CGImage, dither: Bool) -> Outcome {
+    /// Fehler-Gate der Quantisierung. `.strict` ist das bestehende Klein/
+    /// Zielgrößen-Gate (Maximum ≤ 24, Mittel ≤ 3). `.smartChart` (Smart v2):
+    /// 99,9-%-Quantil ≤ 40 und Mittel ≤ 3 – vereinzelte Kantenpixel von
+    /// Antialiasing dürfen abweichen, Flächen, Linien und Text nicht.
+    /// `.planned`: Der Executor erzeugt eine bereits geplante, geprüfte
+    /// Aktion neu (die Bytes hängen nicht vom Gate ab).
+    enum QuantizedErrorGate: Sendable {
+        case strict
+        case smartChart
+        case planned
+    }
+
+    static func encodeQuantized(_ image: CGImage, dither: Bool,
+                                errorGate: QuantizedErrorGate = .strict) -> Outcome {
         let components = 3
         let width = image.width, height = image.height
         guard width > 0, height > 0, width * height <= fullVerificationPixelCap,
@@ -387,6 +400,7 @@ enum PaletteOptimizer {
         // 5. Fehler-Gate gegen die Originalpixel.
         var maxError = 0.0
         var totalError = 0.0
+        var errorHistogram = [Int](repeating: 0, count: 256)
         for pixel in 0..<pixelCount {
             let entry = palette[Int(indices[pixel])]
             let o = pixel * 3
@@ -395,11 +409,22 @@ enum PaletteOptimizer {
                             abs(Double(bytes[o + 2]) - Double(entry.b)))
             maxError = max(maxError, error)
             totalError += error
+            errorHistogram[min(255, Int(error))] += 1
         }
-        guard maxError <= maximumAbsoluteError,
-              totalError / Double(max(1, pixelCount)) <= maximumMeanError
-        else {
-            return .verificationFailed
+        let meanError = totalError / Double(max(1, pixelCount))
+        switch errorGate {
+        case .strict:
+            guard maxError <= maximumAbsoluteError, meanError <= maximumMeanError else {
+                return .verificationFailed
+            }
+        case .smartChart:
+            guard meanError <= SmartImageCalibration.paletteMeanError,
+                  Self.quantile(errorHistogram, total: pixelCount, fraction: 0.999)
+                    <= SmartImageCalibration.paletteP999Error else {
+                return .verificationFailed
+            }
+        case .planned:
+            break
         }
 
         // 6. Packen + Prädiktor + Flate (Wege wie exakt, keine zweite Logik).
@@ -442,6 +467,17 @@ enum PaletteOptimizer {
                                 isQuantized: true,
                                 quality: quality,
                                 edgeIntroduction: edgeIntro))
+    }
+
+    /// Kleinster Fehlerwert, unter dem mindestens `fraction` aller Pixel liegen.
+    static func quantile(_ histogram: [Int], total: Int, fraction: Double) -> Double {
+        let needed = Int((Double(total) * fraction).rounded(.up))
+        var seen = 0
+        for (value, count) in histogram.enumerated() {
+            seen += count
+            if seen >= needed { return Double(value) }
+        }
+        return Double(histogram.count - 1)
     }
 
     /// Kanalkomponente eines 15-bit-Bin-Schlüssels.

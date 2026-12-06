@@ -144,7 +144,7 @@ import UniformTypeIdentifiers
         defer { for r in [klein, smart, qualitaet] { try? FileManager.default.removeItem(at: r.output) } }
 
         for (name, run) in [("Klein", klein), ("Smart", smart)] {
-            guard case .jpeg(_, let target, _, _, _, _, _) = run.action else {
+            guard case .jpeg(_, let target, _, _, _, _, _, _) = run.action else {
                 Issue.record("\(name): erwartete JPEG auf Originalgröße, war \(run.action)")
                 continue
             }

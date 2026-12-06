@@ -111,7 +111,7 @@ import CoreGraphics
             """)
 
         // Und zwar mit GENAU der gewählten Qualität.
-        if case .jpeg(_, _, let used, _, _, _, _) = transformed.first {
+        if case .jpeg(_, _, let used, _, _, _, _, _) = transformed.first {
             #expect(abs(used - quality) < 0.001, """
                 Custom \(quality) wurde als \(used) ausgeführt
                 """)

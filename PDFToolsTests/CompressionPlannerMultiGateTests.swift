@@ -95,7 +95,7 @@ import CoreGraphics
 
         let action = try #require(planned.plan.transformedActions.first,
                                   "Foto wurde gar nicht transformiert")
-        guard case .jpeg(_, _, let quality, _, let ssim, _, _) = action else {
+        guard case .jpeg(_, _, let quality, _, let ssim, _, _, _) = action else {
             Issue.record("Kein JPEG-Plan: \(action)")
             return
         }

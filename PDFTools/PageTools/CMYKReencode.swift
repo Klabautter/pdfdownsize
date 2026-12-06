@@ -396,3 +396,342 @@ enum CMYKReencode {
         return maximum
     }
 }
+
+// MARK: - Smart v2 Stage 1 – Bildhebel (CMYK→sRGB, Foto-/Feingrafik-JPEG)
+
+/// Gemeinsame, deterministische Pipeline der Smart-v2-Bildhebel: Generator
+/// und Executor erzeugen über `workingImage` + `encode` dieselben Bytes.
+///
+/// 1. CMYK → sRGB (nur Smart): Die Anzeigewerte (`CMYKReencode.displaySamples`)
+///    werden im echten Quellprofil gedeutet (DeviceCMYK = ColorSync Generic
+///    CMYK, ICCBased(4) = eingebettetes Profil) und per ColorSync
+///    (relativ farbmetrisch) nach sRGB gerechnet – dieselbe Umrechnung, die
+///    ein ColorSync-Betrachter beim Anzeigen vornimmt. Danach JPEG 4:2:0
+///    progressiv; die Bridge schreibt /DeviceRGB, eine /SMask bleibt.
+/// 2. Fotos aus verlustfreien Quellen: 165 ppi, JPEG 4:2:0.
+/// 3. Feine farbige Grafik: 200-ppi-Boden, JPEG 4:4:4.
+///
+/// Jeder Kandidat besteht ein Ansichts-Gate (150 ppi der Seite) gegen das
+/// Original in derselben Farbsicht; Qualität/Klein erreichen nichts davon.
+enum SmartImageLever {
+    /// Foto-/Feingrafik-JPEG nur ab `minimumRGBJPEGLeverEdge` kürzester Kante:
+    /// schmale Legenden-Streifen sparen als JPEG kaum, verlieren aber 1×-Schärfe.
+    static func rgbJPEGSized(_ resource: PDFImageResource) -> Bool {
+        min(resource.width, resource.height) >= SmartImageCalibration.minimumRGBJPEGLeverEdge
+    }
+
+
+    enum Kind: String, Sendable {
+        case cmykToSRGB = "cmyk-srgb"
+        case photo
+        case fineGraphic = "fine-graphic"
+
+        var dpi: Double {
+            switch self {
+            case .cmykToSRGB: return SmartImageCalibration.cmykDPI
+            case .photo: return SmartImageCalibration.photoDPI
+            case .fineGraphic: return SmartImageCalibration.fineGraphicDPI
+            }
+        }
+
+        var quality: Double {
+            switch self {
+            case .cmykToSRGB: return SmartImageCalibration.cmykQuality
+            case .photo: return SmartImageCalibration.photoQuality
+            case .fineGraphic: return SmartImageCalibration.fineGraphicQuality
+            }
+        }
+
+        var worstTileFloor: Double {
+            self == .fineGraphic ? SmartImageCalibration.fineGraphicWorstTileSSIM
+                                 : SmartImageCalibration.photoWorstTileSSIM
+        }
+
+        func variant(inpaint: Bool) -> JPEGVariant {
+            JPEGVariant(chroma444: self == .fineGraphic,
+                        cmykToSRGB: self == .cmykToSRGB,
+                        inpaintTransparent: inpaint)
+        }
+    }
+
+    // MARK: Freischaltung (rein strukturell)
+
+    /// CMYK → sRGB für Smart (und Klein, siehe `appliesCMYKToSRGB`).
+    /// Qualität bleibt IMMER vierkanalig.
+    /// Masken: /SMask wird mitgeführt (Bridge), /Mask, Farbschlüssel und
+    /// Schablonen sperren. /Decode nur als Vorgabe oder als Adobe-Umkehrung
+    /// eines DCT-Stroms (beides exakt in `displaySamples` übersetzt); JPX-
+    /// /Decode ignorieren Leser, unser Dekoder nicht – gesperrt.
+    static func cmykToSRGBAllowed(resource: PDFImageResource,
+                                  options: ImageCompressionOptions) -> Bool {
+        guard SmartImageCalibration.appliesCMYKToSRGB(to: options),
+              resource.colorSpace == .deviceCMYK
+                || resource.colorSpace == .iccBased(components: 4),
+              resource.pixelColorSpace.componentCount == 4,
+              resource.filters == [.flate] || resource.filters == [.jpx]
+                || resource.filters == [.dct],
+              resource.unknownFilters.isEmpty,
+              resource.bitsPerComponent == 8 || resource.bitsPerComponent == 16,
+              resource.transformCapability.isSafe,
+              !resource.isImageMask, !resource.hasExplicitMask,
+              !resource.hasColorKeyMask else { return false }
+        if resource.hasEffectiveDecodeArray {
+            return resource.hasInvertingCMYKDecodeArray
+        }
+        return true
+    }
+
+    /// Verlustbehaftete RGB-Hebel (Foto/Feingrafik) nur für VERLUSTFREI
+    /// gespeicherte Quellen: Ein vorhandenes JPEG bleibt bei der bewährten
+    /// Leiter (keine Generationsverluste, 2006.11239 unverändert).
+    /// ICCBased(3) behält Werte und Profil (N5); CalRGB/Lab/Palette nicht.
+    static func rgbAllowed(resource: PDFImageResource,
+                           options: ImageCompressionOptions) -> Bool {
+        guard SmartImageCalibration.applies(to: options) else { return false }
+        switch resource.colorSpace {
+        case .deviceRGB, .iccBased(components: 3): break
+        default: return false
+        }
+        guard resource.pixelColorSpace.componentCount == 3,
+              resource.terminalFilter != .dct, resource.terminalFilter != .jpx
+                || resource.filters == [.jpx],
+              resource.unknownFilters.isEmpty,
+              resource.bitsPerComponent == 8 || resource.bitsPerComponent == 16,
+              resource.transformCapability.isSafe,
+              !resource.isImageMask, !resource.hasExplicitMask,
+              !resource.hasColorKeyMask,
+              !resource.hasEffectiveDecodeArray else { return false }
+        return true
+    }
+
+    // MARK: Masken
+
+    /// Beweisbar deckende /SMask: lesbar (8 bit, DeviceGray, ohne /Matte und
+    /// ohne abweichendes /Decode – die Bridge verweigert alles andere) und
+    /// überall 0xFF. Eine solche Maske ändert in keinem Leser ein Pixel; der
+    /// Hebel darf dann ohne Auffüllen kodieren.
+    static func isOpaque(_ mask: (data: Data, width: Int, height: Int)) -> Bool {
+        guard mask.width > 0, mask.height > 0,
+              mask.data.count >= mask.width * mask.height else { return false }
+        return mask.data.withUnsafeBytes { raw -> Bool in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for index in 0..<(mask.width * mask.height) where bytes[index] != 0xFF {
+                return false
+            }
+            return true
+        }
+    }
+
+    // MARK: Farbwandlung
+
+    /// CMYK-Anzeigewerte (DeviceCMYK-Bitmap) im Quellprofil gedeutet und per
+    /// ColorSync nach sRGB gerechnet.
+    static func sRGB(fromDisplayCMYK display: CGImage,
+                     profile: CGColorSpace) -> CGImage? {
+        guard profile.model == .cmyk,
+              let samples = ImageResampler.rawBitmap(display, components: 4),
+              let provider = CGDataProvider(data: samples as CFData),
+              let interpreted = CGImage(
+                width: display.width, height: display.height,
+                bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: display.width * 4, space: profile,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false,
+                intent: .relativeColorimetric),
+              let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: display.width,
+                                  height: display.height, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: srgb,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        ctx.setRenderingIntent(.relativeColorimetric)
+        ctx.interpolationQuality = .none
+        ctx.draw(interpreted, in: CGRect(x: 0, y: 0, width: display.width,
+                                         height: display.height))
+        return ctx.makeImage()
+    }
+
+    // MARK: Auffüllen unsichtbarer Pixel
+
+    /// Unsichtbare Pixel (Alpha 0) bekommen die Farbe des nächsten sichtbaren
+    /// Nachbarn in der Zeile, leere Zeilen die der nächsten gefüllten Zeile.
+    /// Sichtbare Pixel bleiben bitgleich; gerechnet wird im EIGENEN Farbraum
+    /// des Bildes (keine Umrechnung). `nil`: Maske passt nicht zum Raster.
+    static func inpaint(_ image: CGImage, alpha: Data, width: Int,
+                        height: Int) -> CGImage? {
+        guard image.width == width, image.height == height,
+              alpha.count >= width * height,
+              let space = image.colorSpace, space.model == .rgb,
+              let ctx = CGContext(data: nil, width: width, height: height,
+                                  bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: space,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let base = ctx.data else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let px = base.bindMemory(to: UInt32.self, capacity: width * height)
+        var rowFilled = [Bool](repeating: false, count: height)
+        alpha.withUnsafeBytes { raw in
+            let a = raw.bindMemory(to: UInt8.self)
+            for y in 0..<height {
+                let row = y * width
+                var last: UInt32?
+                var pendingStart = -1
+                for x in 0..<width {
+                    if a[row + x] != 0 {
+                        let value = px[row + x]
+                        if pendingStart >= 0 {
+                            for f in pendingStart..<x { px[row + f] = value }
+                            pendingStart = -1
+                        }
+                        last = value
+                    } else if let last {
+                        px[row + x] = last
+                    } else if pendingStart < 0 {
+                        pendingStart = x
+                    }
+                }
+                rowFilled[y] = last != nil
+            }
+        }
+        // Völlig unsichtbare Zeilen: aus der nächsten gefüllten Zeile darüber,
+        // führende aus der ersten gefüllten Zeile.
+        if let first = rowFilled.firstIndex(of: true), rowFilled.contains(false) {
+            var source = first
+            for y in 0..<height {
+                if rowFilled[y] { source = y; continue }
+                (px + y * width).update(from: px + source * width, count: width)
+            }
+        }
+        guard let result = ctx.makeImage() else { return nil }
+        if let profile = ImageResampler.sourceProfile(of: image) {
+            ImageResampler.tagSourceProfile(result, profile)
+        }
+        return result
+    }
+
+    // MARK: Pipeline
+
+    /// Das dreikanalige Arbeitsraster in `target`: dekodieren, (auffüllen),
+    /// verkleinern, (CMYK → sRGB). `decode` ist der Raster-Cache des
+    /// Generators bzw. die Pixelquelle des Executors – dieselben Pixel.
+    static func workingImage(resource: PDFImageResource, target: PixelSize,
+                             variant: JPEGVariant,
+                             decode: (PixelSize) -> CGImage?,
+                             softMask: (data: Data, width: Int, height: Int)?,
+                             cmykProfile: CGColorSpace?) -> CGImage? {
+        func toRGB(_ image: CGImage, at size: PixelSize) -> CGImage? {
+            guard variant.cmykToSRGB else {
+                return ImageResampler.resize(image, to: size, components: 3)
+            }
+            guard let profile = cmykProfile,
+                  let resized = ImageResampler.resize(image, to: size, components: 4),
+                  let display = CMYKReencode.displaySamples(resized, resource: resource)
+            else { return nil }
+            return sRGB(fromDisplayCMYK: display, profile: profile)
+        }
+        if variant.inpaintTransparent {
+            let native = PixelSize(width: resource.width, height: resource.height)
+            guard let mask = softMask, mask.width == native.width,
+                  mask.height == native.height,
+                  let source = decode(native),
+                  let full = toRGB(source, at: native),
+                  let filled = inpaint(full, alpha: mask.data,
+                                       width: mask.width, height: mask.height)
+            else { return nil }
+            return target == native ? filled
+                : ImageResampler.resize(filled, to: target, components: 3)
+        }
+        guard let source = decode(target) else { return nil }
+        return toRGB(source, at: target)
+    }
+
+    /// Progressives mozjpeg (Trellis), 4:2:0 oder 4:4:4 laut Variante.
+    static func encode(_ image: CGImage, quality: Double,
+                       variant: JPEGVariant) -> Data? {
+        if variant.chroma444 {
+            guard let prepared = JPEGEncoder.preparePixels(image),
+                  prepared.components == 3 else { return nil }
+            return JPEGEncoder.encode444(prepared, quality: quality)
+        }
+        return JPEGEncoder.encode(image, quality: quality, backend: .mozjpeg)
+    }
+
+    /// Executor: dieselben Bytes wie beim Planen.
+    static func payload(resource: PDFImageResource, target: PixelSize,
+                        quality: Double, variant: JPEGVariant,
+                        pixels: ImagePixelSource) -> Data? {
+        let mask = variant.inpaintTransparent ? pixels.softMask(for: resource) : nil
+        guard let working = workingImage(
+                resource: resource, target: target, variant: variant,
+                decode: { pixels.decodedImage(for: resource, target: $0) },
+                softMask: mask,
+                cmykProfile: variant.cmykToSRGB
+                    ? pixels.cmykGateColorSpace(for: resource) : nil) else { return nil }
+        return encode(working, quality: quality, variant: variant)
+    }
+
+    // MARK: Ansichts-Gate
+
+    /// Messraster der normalen Leseansicht (150 ppi der größten Platzierung),
+    /// nie größer als das Original und höchstens `maximumViewEdge`.
+    static func viewSize(for resource: PDFImageResource) -> PixelSize {
+        var width = resource.width, height = resource.height
+        if let dpi = resource.effectiveDPI, dpi > SmartImageCalibration.viewDPI {
+            let factor = SmartImageCalibration.viewDPI / dpi
+            width = max(8, Int((Double(width) * factor).rounded()))
+            height = max(8, Int((Double(height) * factor).rounded()))
+        }
+        let edge = max(width, height)
+        if edge > SmartImageCalibration.maximumViewEdge {
+            let factor = Double(SmartImageCalibration.maximumViewEdge) / Double(edge)
+            width = max(8, Int((Double(width) * factor).rounded()))
+            height = max(8, Int((Double(height) * factor).rounded()))
+        }
+        return PixelSize(width: min(width, resource.width),
+                         height: min(height, resource.height))
+    }
+
+    struct GateOutcome {
+        let measurement: QualityGateMeasurement
+        let maxTileDeltaE76: Double?
+        let passed: Bool
+        let failure: String?
+    }
+
+    /// Kandidat (dekodiertes JPEG) gegen die Referenz in derselben Farbsicht,
+    /// beide auf dem Ansichtsraster: Katastrophen-Floor + Smart-Zelle der
+    /// Klasse (inkl. Farberhalt) + Kachel-SSIM-Boden + ΔE-Grenzen.
+    static func gate(referenceView: CGImage, candidateJPEG: Data,
+                     keepSourceValues: Bool, gateClass: QualityGateClass,
+                     kind: Kind) -> GateOutcome? {
+        let view = PixelSize(width: referenceView.width, height: referenceView.height)
+        let edge = max(view.width, view.height)
+        guard let decoded = ImageResampler.decodeJPEG(candidateJPEG,
+                                                      keepSourceValues: keepSourceValues),
+              let candidateView = ImageResampler.resize(decoded, to: view, components: 3),
+              let reference = QualityGates.sample(referenceView, maxEdge: edge),
+              let candidate = QualityGates.sample(candidateView, maxEdge: edge),
+              let measurement = QualityGates.measure(reference: reference,
+                                                     candidate: candidate) else { return nil }
+        let tileDelta = reference.isColor
+            ? CMYKReencode.maxTileDeltaE76(reference: reference, candidate: candidate) : nil
+        var failure: String?
+        if case .fail(let violated) = QualityGates.qualityVerdict(
+            policy: .catastrophicFloors(for: gateClass), measurement: measurement) {
+            failure = "catastrophic \(violated)"
+        } else if case .fail(let violated) = QualityGates.qualityVerdict(
+            policy: .policy(preset: .smart, imageClass: gateClass), measurement: measurement) {
+            failure = "smart-floor \(violated)"
+        } else if (measurement.worstTileSSIM ?? 0) < kind.worstTileFloor {
+            failure = String(format: "worst-tile %.4f", measurement.worstTileSSIM ?? 0)
+        } else if let mean = measurement.meanDeltaE76,
+                  mean > SmartImageCalibration.maximumMeanDeltaE76 {
+            failure = String(format: "mean dE %.2f", mean)
+        } else if let tile = tileDelta, tile > SmartImageCalibration.maximumTileDeltaE76 {
+            failure = String(format: "tile dE %.2f", tile)
+        }
+        return GateOutcome(measurement: measurement, maxTileDeltaE76: tileDelta,
+                           passed: failure == nil, failure: failure)
+    }
+}

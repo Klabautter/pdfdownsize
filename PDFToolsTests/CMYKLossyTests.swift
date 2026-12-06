@@ -171,7 +171,11 @@ import PDFKit
         let url = try Self.cmykJpegPDF(jpeg: jpeg, pixels: 2000, placedPoints: 150)
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let planned = try CompressionPipeline.plan(inputURL: url, options: .smart)
+        // Die YCCK-Leiter selbst (Rückfall, wenn der Smart-v2-sRGB-Hebel aus
+        // ist oder sein Gate verfehlt): Hebel abgeschaltet.
+        var smartYCCK = CompressionOptions.smart
+        smartYCCK.image.smartV2Levers = false
+        let planned = try CompressionPipeline.plan(inputURL: url, options: smartYCCK)
         guard case .cmykJpegReencode(_, _, let quality, _, _) = planned.plan.actions[0] else {
             Issue.record("Smart plant keinen YCCK-Re-Encode: \(planned.plan.actions[0])")
             return
@@ -183,7 +187,7 @@ import PDFKit
             .appendingPathComponent("cmyk-smart-\(UUID().uuidString).pdf")
         defer { try? FileManager.default.removeItem(at: out) }
         _ = try CompressionPipeline.run(inputURL: url, outputURL: out,
-                                        options: .smart)
+                                        options: smartYCCK)
 
         let core = try PDFCoreDocument(path: out.path)
         let r = try #require(try core.imageResources().first)
@@ -358,12 +362,20 @@ import PDFKit
             let outcome = try CompressionPipeline.run(inputURL: url, outputURL: out,
                                                       options: options)
             sizes.append(Compressor.fileSize(of: out))
-            if name != "Qualität" || placement.1 {
-                #expect(outcome.execution.cmykReencodedImages == 1,
-                        "\(name): kein YCCK-Re-Encode")
-            }
             let r = try #require(try PDFCoreDocument(path: out.path).imageResources().first)
-            #expect(r.colorSpace == .deviceCMYK, "\(name): Farbraum \(r.colorSpace)")
+            if name == "Qualität" {
+                // Qualität: YCCK, vierkanalig (Smart-v2-Vertrag).
+                if placement.1 {
+                    #expect(outcome.execution.cmykReencodedImages == 1,
+                            "\(name): kein YCCK-Re-Encode")
+                }
+                #expect(r.colorSpace == .deviceCMYK, "\(name): Farbraum \(r.colorSpace)")
+            } else {
+                // Klein/Smart v2: ColorSync CMYK → sRGB, JPEG.
+                #expect(r.colorSpace == .deviceRGB, "\(name): Farbraum \(r.colorSpace)")
+                #expect(r.terminalFilter == .dct, "\(name)")
+                try Self.expectSamePage(url, out, name)
+            }
         }
         #expect(sizes[0] < sizes[1], "Klein \(sizes[0]) nicht unter Smart \(sizes[1])")
         #expect(sizes[1] < sizes[2], "Smart \(sizes[1]) nicht unter Qualität \(sizes[2])")
@@ -404,11 +416,16 @@ import PDFKit
             defer { try? FileManager.default.removeItem(at: out) }
             let outcome = try CompressionPipeline.run(inputURL: url, outputURL: out,
                                                       options: options)
-            #expect(outcome.execution.cmykReencodedImages == 1, "\(name)")
             #expect(Compressor.fileSize(of: out) < Compressor.fileSize(of: url), "\(name)")
             let r = try #require(try PDFCoreDocument(path: out.path).imageResources().first)
             #expect(!r.hasDecodeArray, "\(name): /Decode blieb stehen")
-            #expect(r.colorSpace == .deviceCMYK, "\(name): Farbraum \(r.colorSpace)")
+            if name == "Qualität" {
+                #expect(outcome.execution.cmykReencodedImages == 1, "\(name)")
+                #expect(r.colorSpace == .deviceCMYK, "\(name): Farbraum \(r.colorSpace)")
+            } else {
+                // Smart v2: Die Adobe-Umkehrung geht korrekt in die sRGB-Anzeige.
+                #expect(r.colorSpace == .deviceRGB, "\(name): Farbraum \(r.colorSpace)")
+            }
             try Self.expectSamePage(url, out, name)
         }
     }
@@ -442,7 +459,9 @@ import PDFKit
             targetDPI: 220, tolerance: 1.15, maxPixelEdge: 4000,
             hardPixelCap: false, forceGrayscale: false, aggressiveGraphics: false,
             qualityPolicy: .adaptive(ladder: [0.02], minimumSSIM: 0.90))
-        let options = CompressionOptions(image: imageOptions)
+        var leverless = imageOptions
+        leverless.smartV2Levers = false   // YCCK-Leiter + Flate-Rückfall prüfen
+        let options = CompressionOptions(image: leverless)
 
         let out = FileManager.default.temporaryDirectory
             .appendingPathComponent("cmyk-flate-\(UUID().uuidString).pdf")
@@ -489,17 +508,19 @@ import PDFKit
         }
         let runOne = try CompressionPipeline.run(inputURL: url, outputURL: first,
                                                  options: options)
-        #expect(runOne.execution.cmykReencodedImages == 1)
+        // Klein/Smart v2: erster Lauf rechnet nach sRGB (kein YCCK).
+        #expect(runOne.execution.cmykReencodedImages == 0)
+        let firstImage = try #require(try PDFCoreDocument(path: first.path).imageResources().first)
+        #expect(firstImage.colorSpace == .deviceRGB)
         let runTwo = try CompressionPipeline.run(inputURL: first, outputURL: second,
                                                  options: options)
         #expect(runTwo.execution.cmykReencodedImages == 0, "Zweiter Lauf kodiert erneut")
 
-        func pixels(_ url: URL) throws -> Data? {
+        func stream(_ url: URL) throws -> Data? {
             let core = try PDFCoreDocument(path: url.path)
             let r = try #require(try core.imageResources().first)
-            let bytes = try #require(core.imageStreamData(objectID: r.objectID, decoded: false))
-            return CMYKPipelineTests.cmykPixels(try #require(ImageResampler.decodeJPEG(bytes)))
+            return core.imageStreamData(objectID: r.objectID, decoded: false)
         }
-        #expect(try pixels(first) == pixels(second), "Pixel haben sich verändert")
+        #expect(try stream(first) == stream(second), "Zweiter Lauf hat das JPEG neu kodiert")
     }
 }

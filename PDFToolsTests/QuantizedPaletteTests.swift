@@ -115,17 +115,30 @@ import CoreGraphics
                 "Klein + Ziel hat die Quantisierung verloren")
     }
 
-    @Test(.hangGuard) func smartPlantNieQuantisiert() throws {
+    /// Smart v2 (Nutzerfreigabe 2026-12-06): Smart darf eine Chart-Palette
+    /// fahren – aber nur die gegatete, UNGEDITHERTE Smart-v2-Palette, nie die
+    /// Klein-/Zielgrößen-Quantisierung (`indexed-q-…`, mit Dithering).
+    @Test(.hangGuard) func smartQuantisiertNurUeberDieChartPalette() throws {
         let url = try PDFFixtures.gradientScreenshotPDF()
         defer { try? FileManager.default.removeItem(at: url) }
         let planned = try CompressionPipeline.plan(inputURL: url,
                                                    options: .smart)
-        let quantized = planned.plan.actions.filter {
-            if case .indexed(_, _, _, _, _, _, _, let q, _) = $0 { return q }
+        let dithered = planned.plan.actions.filter {
+            if case .indexed(_, _, _, _, _, _, _, true, let d) = $0 { return d }
             return false
         }
-        #expect(quantized.isEmpty,
-                "Smart darf keine Farbreduktion fahren: \(quantized)")
+        #expect(dithered.isEmpty, "Smart darf nicht dithern: \(dithered)")
+        let kleinIDs = planned.plan.candidateSets.flatMap(\.candidates)
+            .map(\.id.rawValue).filter { $0.hasPrefix("indexed-q-") }
+        #expect(kleinIDs.isEmpty, "Klein-Quantisierung in Smart: \(kleinIDs)")
+        // Ohne Smart-v2-Hebel bleibt Smart ohne jede Farbreduktion.
+        var leverless = CompressionOptions.smart
+        leverless.image.smartV2Levers = false
+        let legacy = try CompressionPipeline.plan(inputURL: url, options: leverless)
+        #expect(legacy.plan.actions.allSatisfy {
+            if case .indexed(_, _, _, _, _, _, _, let q, _) = $0 { return !q }
+            return true
+        })
     }
 
     /// Seit 2026-10-01 nur für kleine Bilder (≤ 128 × 128 px am Ziel,

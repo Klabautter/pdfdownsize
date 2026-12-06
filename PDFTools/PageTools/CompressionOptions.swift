@@ -410,6 +410,12 @@ struct ImageCompressionOptions: Equatable, Codable, Sendable {
     /// Optional for backward-compatible decoding of saved options.
     var experimentalSmartPhotoCandidates: Bool? = nil
 
+    /// Smart v2 Stage 1 – kalibrierte Bildhebel (`SmartImageCalibration`).
+    /// nil/true = an (Smart; CMYK→sRGB auch Klein), false = aus (Test-Naht
+    /// für die bestehende YCCK-/Leiter-Maschinerie). Optional für das
+    /// rückwärtskompatible Dekodieren gespeicherter Optionen.
+    var smartV2Levers: Bool? = nil
+
     /// Bilevel-Politik (Phase 2b); Default ist der verlustfreie Race.
     var bilevelPolicy: BilevelPolicy = .auto
 
@@ -807,5 +813,92 @@ enum CompressionPresetFactory {
             image: image,
             metadataPolicy: stripMetadata ? .strip : .preserve,
             linearizationPolicy: linearize ? .fastWebView : .none)
+    }
+}
+
+// MARK: - Smart v2 Stage 1 – Bild-Kalibrierung (2026-12-06)
+
+/// Wie ein JPEG-Ersatz kodiert wird, wenn er von der Standardleiter abweicht.
+/// Steht in der Aktion, damit der Executor ohne Planner-Payload dieselben
+/// Bytes deterministisch neu erzeugt (Finding 11).
+struct JPEGVariant: Hashable, Codable, Sendable {
+    /// 4:4:4 statt 4:2:0: feine farbige Linien (Drahtgitter) ohne Farbsaum.
+    var chroma444: Bool = false
+    /// Smart-only: CMYK über ColorSync (Quellprofil → sRGB) als
+    /// dreikanaliges JPEG; die Bridge schreibt /DeviceRGB. Qualität und
+    /// Klein erzeugen das nie (Qualität MUSS CMYK erhalten).
+    var cmykToSRGB: Bool = false
+    /// Unsichtbare Pixel (SMask = 0) vor dem Kodieren aus den sichtbaren
+    /// Nachbarn auffüllen, damit JPEG an Maskenkanten nicht klingelt. Die
+    /// /SMask selbst bleibt unverändert.
+    var inpaintTransparent: Bool = false
+}
+
+/// Smart v2 Stage 1 – kalibrierte Bildhebel (Prototyp
+/// `proto-v2-images-20261206`, Nutzerfreigabe nach Crop-Sichtung).
+///
+/// Vertrag: Smart ist NICHT verlustfrei. Leichte, messbare Weichheit (bei
+/// 2× Zoom subtil) ist zulässig, solange die normale 1×-Ansicht sauber,
+/// scharf und artefaktfrei bleibt. Qualität bleibt unberührt (CMYK bleibt
+/// vierkanalig), Klein ebenso.
+enum SmartImageCalibration {
+    /// CMYK → sRGB (ColorSync) + JPEG 4:2:0 progressiv.
+    static let cmykDPI: Double = 160
+    static let cmykQuality: Double = 0.82
+    /// Kontinuierliche Fotos aus verlustfreien Quellen (Flate/JPX/LZW).
+    static let photoDPI: Double = 165
+    /// Kürzeste Kante (Quellpixel), ab der Foto-/Feingrafik-JPEG-Hebel greifen.
+    static let minimumRGBJPEGLeverEdge = 96
+    static let photoQuality: Double = 0.80
+    /// Feine farbige Grafik / Drahtgitter (lineArt mit Verläufen): 4:4:4
+    /// mit 200-ppi-Boden – darunter brechen 1-px-Linien.
+    static let fineGraphicDPI: Double = 200
+    static let fineGraphicQuality: Double = 0.82
+    /// Überdimensionierte Raster-Charts: ≤ 256 Farben (/Indexed, Predictor 15).
+    static let chartPaletteDPI: Double = 250
+    /// Fehlergrenzen der Chart-Palette: 99,9-%-Quantil des Kanalfehlers und
+    /// Mittel (Prototyp: p99.9 ≤ 40 hielt Text und Linien sauber).
+    static let paletteP999Error: Double = 40
+    static let paletteMeanError: Double = 3.0
+
+    /// Messraster der Hebel-Gates: normale Leseansicht (150 ppi der Seite).
+    static let viewDPI: Double = 150
+    /// Obergrenze des Messrasters (Kante) – Rechenzeit.
+    static let maximumViewEdge = 2400
+    /// Kachel-Untergrenzen (8×8-Kachelraster der Messung).
+    static let photoWorstTileSSIM: Double = 0.90
+    static let fineGraphicWorstTileSSIM: Double = 0.88
+    /// Farbe: mittleres ΔE76 (= Smart-Fotozelle) und lokales Kachel-ΔE gegen
+    /// die Referenz in derselben ColorSync-Sicht. Gemessen 1:1 am Bildraster
+    /// (inkl. 4:2:0-Rauschen auf satten Kartenfarben: 1,3–5,2 bei USGS);
+    /// die Seitenwirkung prüft die Render-Verifikation.
+    static let maximumMeanDeltaE76: Double = 6.0
+    static let maximumTileDeltaE76: Double = 8.0
+    /// Zweite Stufe, wenn die kalibrierte Qualität ihr Gate verfehlt: +0,06
+    /// (höchstens 0,90) – immer noch ein Bruchteil von YCCK/Flate.
+    static let retryQualityStep: Double = 0.06
+    static let maximumRetryQuality: Double = 0.90
+
+    /// Nur Smart (adaptive Politik, Smart-SSIM-Zusage), nie Graustufen-Zwang.
+    static func applies(to options: ImageCompressionOptions) -> Bool {
+        guard case .adaptive = options.qualityPolicy, options.smartV2Levers != false
+        else { return false }
+        return QualityGatePreset(ssimThreshold: options.ssimThreshold) == .smart
+            && !options.forceGrayscale
+    }
+
+    /// CMYK → sRGB zusätzlich für Klein (sichtbarer Verlust erlaubt): Ohne
+    /// das läge Klein (YCCK, vierkanalig) über Smart – die Stufenfolge
+    /// Klein ≤ Smart ≤ Qualität bräche. Qualität NIE.
+    static func appliesCMYKToSRGB(to options: ImageCompressionOptions) -> Bool {
+        guard case .adaptive = options.qualityPolicy, options.smartV2Levers != false,
+              !options.forceGrayscale else { return false }
+        let preset = QualityGatePreset(ssimThreshold: options.ssimThreshold)
+        return preset == .smart || preset == .small
+    }
+
+    /// Ziel-ppi des CMYK-Hebels: Smart 160, Klein sein eigenes (niedrigeres) Ziel.
+    static func cmykDPI(for options: ImageCompressionOptions) -> Double {
+        min(cmykDPI, options.targetDPI)
     }
 }
