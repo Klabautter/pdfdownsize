@@ -116,12 +116,10 @@ import PDFKit
 
     // MARK: - V2-8 (§14.7) – Duplicate Form XObjects
     //
-    // Statusprüfung + Festnagelung: Der bestehende Whitelist-Pass mergt
-    // Form-XObjects bereits GENAU dann, wenn Content-Hash und die
-    // kanonische Dict-Form (inkl. /Resources) identisch sind. Mehr wird
-    // bewusst NICHT geöffnet: Schlüssel außerhalb der Whitelist (/Matrix,
-    // /Group, /OC) bleiben getrennt, weil Placement-/Transparenz-/State-
-    // Semantik dort nicht nachweislich gleich ist.
+    // Festnagelung: Form-XObjects mergen nur bei identischem Inhalt und
+    // IDENTISCHEM Dict. /Matrix, /Group und /OC gehören daher in den Hash;
+    // ein fehlender oder abweichender Schlüssel bleibt getrennt.
+    // /BBox und /Matrix werden numerisch normalisiert (0 == 0.0).
 
     @Test(.hangGuard) func identischeFormenMergenBeiGleichemContentUndResources()
         throws {
@@ -144,16 +142,25 @@ import PDFKit
                 "Form-Render verändert: \(render.map(\.changedAreaRatio))")
     }
 
-    @Test(.hangGuard) func formenMitMatrixBleibenBewusstGetrennt() throws {
-        // Beide Formen tragen DENSELBEN /Matrix-Eintrag – trotzdem kein
-        // Merge: /Matrix liegt außerhalb der Vergleichs-Whitelist, weil
-        // Placement-Semantik nicht nachweislich gleich ist (§14.7).
+    @Test(.hangGuard) func formenMitIdentischerMatrixWerdenVerlustfreiGemergt() throws {
+        // L2: /Matrix ist placement-semantisch, also Teil des Dict-Hashes.
+        // IDENTISCHE Matrizen (inkl. Multiplizität) dürfen deshalb teilen.
         let url = try PDFFixtures.identicalFormXObjectsPDF(withMatrix: true)
         defer { try? FileManager.default.removeItem(at: url) }
         let doc = try PDFCoreDocument(path: url.path)
         let stats = try doc.deduplicate()
+        #expect(stats.mergedStreams == 1,
+                "Form mit identischer /Matrix darf teilen: \(stats)")
+    }
+
+    @Test(.hangGuard) func formenMitAbweichenderMatrixBleibenGetrennt() throws {
+        let url = try PDFFixtures.identicalFormXObjectsPDF(
+            distinctMatrices: true, name: "distinct-form-matrices")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let doc = try PDFCoreDocument(path: url.path)
+        let stats = try doc.deduplicate()
         #expect(stats.mergedStreams == 0,
-                "Form mit /Matrix wurde gemergt: \(stats)")
+                "Formen mit unterschiedlicher /Matrix wurden gemergt: \(stats)")
     }
 
     // MARK: - Pipeline-Ebene

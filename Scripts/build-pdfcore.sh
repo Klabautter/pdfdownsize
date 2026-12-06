@@ -85,7 +85,11 @@ libtool -static -o "$CORE_DEST/lib/libpdfcore.a" \
 # libqpdf ist mit Zopfli übersetzt – ohne libzopfli.a scheitert der App-Link
 # an undefinierten Zopfli-Symbolen.
 
-cp "$CORE_SRC/pdfcore.h" "$CORE_DEST/include/pdfcore/"
+# Preserve an unchanged public header's mtime: copying it unconditionally
+# invalidates Swift's Clang module and forces a whole-module app rebuild.
+if ! cmp -s "$CORE_SRC/pdfcore.h" "$CORE_DEST/include/pdfcore/pdfcore.h"; then
+    cp "$CORE_SRC/pdfcore.h" "$CORE_DEST/include/pdfcore/"
+fi
 
 require_arm64_only "$CORE_DEST/lib/libpdfcore.a"
 echo "✓ pdfcore aktualisiert"
