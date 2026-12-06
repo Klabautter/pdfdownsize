@@ -434,6 +434,12 @@ enum RateDistortionOptimizer {
             case .peakDeltaE76:
                 value = measurement.peakDeltaE76
                 limit = policy.maxPeakDeltaE76
+            case .worstTileSSIM:
+                value = measurement.worstTileSSIM
+                limit = policy.worstTileSSIM
+            case .worstEdgeTileSSIM:
+                value = measurement.worstEdgeTileSSIM
+                limit = policy.worstEdgeTileSSIM
             }
             let valueText = value.map { String(format: "%.4f", $0) } ?? "?"
             let limitText = limit.map { String(format: "%.2f", $0) } ?? "?"

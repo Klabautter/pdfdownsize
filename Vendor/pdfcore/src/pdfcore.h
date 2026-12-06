@@ -149,6 +149,13 @@ int pdfcore_attachment_count(pdfcore_document_t *doc);
 int pdfcore_get_image_icc_profile(pdfcore_document_t *doc, int obj, int gen,
                                   unsigned char **out, size_t *out_len);
 
+/// Dekodierte 8-Bit-/SMask eines Bildobjekts (ohne /Matte, ohne abweichendes
+/// /Decode) als exakt width*height Graustufenbytes. Puffer mit free() freigeben.
+/// CHECK_FAILED = keine geeignete /SMask vorhanden.
+int pdfcore_get_image_soft_mask(pdfcore_document_t *doc, int obj, int gen,
+                                unsigned char **out, size_t *out_len,
+                                int *width, int *height);
+
 /// Masterplan E4: PDF/A-Teil laut XMP (pdfaid:part), 0 = keine Behauptung.
 int pdfcore_pdfa_part(pdfcore_document_t *doc);
 
@@ -875,6 +882,13 @@ int pdfcore_jpeg_encode_fast(const unsigned char *pixels, size_t pixels_len,
                              int width, int height, int components,
                              int quality, int fast_mode,
                              unsigned char **out, size_t *out_len);
+
+/* Wie pdfcore_jpeg_encode / _fast, mit optionalem 4:4:4-Chroma-Sampling
+ * (`chroma_444 != 0`) für farbkantige Grafiken/Diagramme ohne Farbsaum. */
+int pdfcore_jpeg_encode_ex(const unsigned char *pixels, size_t pixels_len,
+                           int width, int height, int components,
+                           int quality, int fast_mode, int chroma_444,
+                           unsigned char **out, size_t *out_len);
 
 /* Phase 6C (Roadmap) – verlustbehafteter CMYK-Re-Encode über mozjpeg.
  *

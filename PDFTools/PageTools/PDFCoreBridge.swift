@@ -1182,6 +1182,20 @@ extension PDFCoreDocument {
     ///   `nil` geliefert – niemals Ersatzdaten.
     /// Masterplan N20: Das ICCBased-Profil eines Bildes (auch als Basis von
     /// /Indexed), nil ohne Profil.
+    func imageSoftMask(objectID: PDFObjectID)
+        -> (data: Data, width: Int, height: Int)? {
+        gate.lock(); defer { gate.unlock() }
+        var ptr: UnsafeMutablePointer<UInt8>?
+        var count = 0
+        var w: Int32 = 0, h: Int32 = 0
+        let rc = pdfcore_get_image_soft_mask(handle, Int32(objectID.objectNumber),
+            Int32(objectID.generation), &ptr, &count, &w, &h)
+        defer { if let ptr { free(ptr) } }
+        guard rc == PDFCORE_OK.rawValue, let ptr, w > 0, h > 0,
+              count == Int(w) * Int(h) else { return nil }
+        return (Data(bytes: ptr, count: count), Int(w), Int(h))
+    }
+
     func imageICCProfile(objectID: PDFObjectID) -> Data? {
         gate.lock(); defer { gate.unlock() }
         var ptr: UnsafeMutablePointer<UInt8>?

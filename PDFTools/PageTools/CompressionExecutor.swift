@@ -982,6 +982,10 @@ struct LibQPDFPixelSource: ImagePixelSource {
 
     let document: PDFCoreDocument
 
+    func softMask(for resource: PDFImageResource) -> (data: Data, width: Int, height: Int)? {
+        document.imageSoftMask(objectID: resource.objectID)
+    }
+
     /// Masterplan N5 (ersetzt A4): Ein dreikanaliges /ICCBased bleibt beim
     /// Ersatz stehen, die Pixel bleiben Werte dieses Profils. A4 rechnete sie
     /// beim Dekodieren nach sRGB um – alles außerhalb von sRGB (Display P3,

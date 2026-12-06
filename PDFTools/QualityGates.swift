@@ -72,6 +72,8 @@ enum QualityGateMetric: String, Equatable, Sendable {
     case textRegionScore
     case deltaE76
     case peakDeltaE76
+    case worstTileSSIM
+    case worstEdgeTileSSIM
 }
 
 /// Grenzwerte einer Preset/Klasse-Zelle. `nil` heißt: Diese Metrik wird in
@@ -82,6 +84,10 @@ struct QualityGatePolicy: Equatable, Sendable {
     var edgeWeightedScore: Double
     var textRegionScore: Double?
     var maxDeltaE76: Double?
+    /// Optionales Minimum über ALLE Kacheln (nil = nicht geprüft).
+    var worstTileSSIM: Double? = nil
+    /// Optionales Minimum über alle Kanten-Kacheln (Sobel-Dichte ≥ minimumEdgeDensity).
+    var worstEdgeTileSSIM: Double? = nil
 
     /// Spitzen-ΔE der Smart-Fotozelle: der Startwert 12 aus dem Masterplan.
     /// Seiten-QA von MRC und die Render-Stichprobe leiten sich davon ab.
@@ -245,6 +251,23 @@ struct QualityGatePolicy: Equatable, Sendable {
         return policy
     }
 
+    /// Strenges Kanten-/Text-Gate für Smarts P2-JPEG-Kandidaten neben Flate auf
+    /// großen `.graphics`-Abbildungen (auf dem feinen 1024-px-Messraster).
+    /// Schützt scharfe Diagramme, dünne farbige Linien und kleinen Rastertext
+    /// über worst-tile und worst-high-gradient-tile SSIM.
+    static var losslessImageJPEG: QualityGatePolicy {
+        var policy = QualityGatePolicy(
+            globalSSIM: 0.995,
+            p05TileSSIM: 0.99,
+            edgeWeightedScore: 0.99,
+            textRegionScore: 0.99,
+            maxDeltaE76: 0.8,
+            worstTileSSIM: 0.99,
+            worstEdgeTileSSIM: 0.99)
+        policy.minPeakChromaRetention = 0.95
+        return policy
+    }
+
     // MARK: Masterplan §10.3 – Catastrophic Floor (V2-4, unverhandelbar)
 
     /// Der KATASTROPHEN-FLOOR – die Mindest-Matrix, die JEDER verlustbehaftete
@@ -317,6 +340,10 @@ struct QualityGateMeasurement: Equatable, Sendable {
     let tileSSIMs: [Double]
     let tileGrid: Int
     let isColor: Bool
+    /// Schlechteste Einzelkachel über alle Kacheln.
+    var worstTileSSIM: Double? = nil
+    /// Schlechteste Einzelkachel über alle Kantenkacheln (Sobel-Dichte ≥ minimumEdgeDensity).
+    var worstEdgeTileSSIM: Double? = nil
 
     /// Q = min über die geprüften strukturellen Metriken (ohne ΔE/PSNR).
     var qualityScore: Double {
@@ -744,6 +771,15 @@ enum QualityGates {
 
         let densities = precomputedDensities ?? edgeDensities(reference: reference, tiles: tiles)
         let edge = edgeWeightedScore(tiles: tiles, densities: densities, global: Double(global))
+        let worstTile = tileScoresAsDouble.min()
+        let worstEdgeTile: Double? = {
+            var minimum: Double?
+            for (tile, density) in zip(tiles, densities) where density >= minimumEdgeDensity {
+                let score = Double(tile.score)
+                if minimum == nil || score < minimum! { minimum = score }
+            }
+            return minimum
+        }()
         let text: Double? = {
             if let flags = precomputedTextFlags, flags.count == tiles.count {
                 var minimum: Double?
@@ -786,7 +822,9 @@ enum QualityGates {
             psnr: psnr(reference: reference.luma, candidate: candidate.luma),
             tileSSIMs: tileScoresAsDouble,
             tileGrid: tileGrid,
-            isColor: reference.isColor)
+            isColor: reference.isColor,
+            worstTileSSIM: worstTile,
+            worstEdgeTileSSIM: worstEdgeTile)
     }
 
     static func measure(reference: Sample, candidate: Sample) -> QualityGateMeasurement? {
@@ -1436,6 +1474,15 @@ enum QualityGates {
            peak > limit,
            (measurement.peakChromaRetention ?? 0) < policy.minPeakChromaRetention {
             violated.append(.peakDeltaE76)
+        }
+        if let limit = policy.worstTileSSIM,
+           measurement.worstTileSSIM == nil
+            || (measurement.worstTileSSIM ?? -.infinity) < limit {
+            violated.append(.worstTileSSIM)
+        }
+        if let limit = policy.worstEdgeTileSSIM,
+           let worstEdge = measurement.worstEdgeTileSSIM, worstEdge < limit {
+            violated.append(.worstEdgeTileSSIM)
         }
         return violated.isEmpty ? .pass : .fail(violated)
     }

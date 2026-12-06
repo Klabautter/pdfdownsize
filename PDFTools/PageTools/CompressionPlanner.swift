@@ -45,6 +45,8 @@ protocol ImagePixelSource: Sendable {
     /// The actual CMYK profile for the native-detail gate. Missing/invalid
     /// ICC profiles fail closed; never validate ICCBased(4) as DeviceCMYK.
     func cmykGateColorSpace(for resource: PDFImageResource) -> CGColorSpace?
+    /// Unscaled 8-bit alpha; nil for absent/unsupported masks (fail closed).
+    func softMask(for resource: PDFImageResource) -> (data: Data, width: Int, height: Int)?
 
     /// V2-Maps-Perf – kanonische Dekodier-Ebene für den Raster-Cache
     /// (PixelDecodeCache): Ebene 0 = volle Dekodierung; Quellen mit eigenem
@@ -79,6 +81,7 @@ extension ImagePixelSource {
     func cmykGateColorSpace(for resource: PDFImageResource) -> CGColorSpace? {
         resource.colorSpace == .deviceCMYK ? CGColorSpaceCreateDeviceCMYK() : nil
     }
+    func softMask(for resource: PDFImageResource) -> (data: Data, width: Int, height: Int)? { nil }
 
     /// V2-Maps-Perf – kanonische Dekodier-Ebene für den Raster-Cache
     /// (PixelDecodeCache): Ebene 0 = volle Dekodierung; Quellen mit eigenem
