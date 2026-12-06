@@ -415,6 +415,10 @@ struct ImageCompressionOptions: Equatable, Codable, Sendable {
     /// für die bestehende YCCK-/Leiter-Maschinerie). Optional für das
     /// rückwärtskompatible Dekodieren gespeicherter Optionen.
     var smartV2Levers: Bool? = nil
+    /// s2-speed-q – Test-Nähte (nil = an): bestandener RGB-Hebel beendet die
+    /// Legacy-Suche; Qualitäts-Probe eine Stufe unter der kalibrierten.
+    var smartV2EarlyReturn: Bool? = nil
+    var smartV2QualityProbe: Bool? = nil
 
     /// Bilevel-Politik (Phase 2b); Default ist der verlustfreie Race.
     var bilevelPolicy: BilevelPolicy = .auto
@@ -878,6 +882,16 @@ enum SmartImageCalibration {
     /// (höchstens 0,90) – immer noch ein Bruchteil von YCCK/Flate.
     static let retryQualityStep: Double = 0.06
     static let maximumRetryQuality: Double = 0.90
+
+    /// s2-speed-q (2026-12-06): Qualität je Bild statt fest. Zuerst wird
+    /// EINE Stufe darunter (−0,06) kodiert; sie gilt nur, wenn sie alle Gates
+    /// oben MIT Reserve hält (Kachel-SSIM ≥ Boden + Reserve, ΔE-Grenzen
+    /// minus Reserve). Sonst die kalibrierte Qualität, dann +0,06.
+    /// Stage-2-A: eine abgestimmte mozjpeg-Qualität spart auf nasa, modis,
+    /// 2006.11239 12–17 % bei gleichem SSIM/Kachel-SSIM.
+    static let probeQualityStep: Double = 0.06
+    static let probeWorstTileMargin: Double = 0.02
+    static let probeDeltaEMargin: Double = 1.0
 
     /// Nur Smart (adaptive Politik, Smart-SSIM-Zusage), nie Graustufen-Zwang.
     static func applies(to options: ImageCompressionOptions) -> Bool {

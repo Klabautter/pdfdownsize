@@ -699,6 +699,36 @@ enum SmartImageLever {
         let failure: String?
     }
 
+    // MARK: Qualität je Bild (s2-speed-q)
+
+    /// Kodierreihenfolge eines JPEG-Hebels: Probe (kalibriert − 0,06), die
+    /// kalibrierte Qualität, eine Stufe höher. Die erste, die besteht, gilt;
+    /// die Probe zusätzlich nur mit Reserve (`probeHasMargin`).
+    static func qualitySteps(for kind: Kind, options: ImageCompressionOptions) -> [Double] {
+        let retry = min(SmartImageCalibration.maximumRetryQuality,
+                        kind.quality + SmartImageCalibration.retryQualityStep)
+        guard options.smartV2QualityProbe != false else { return [kind.quality, retry] }
+        let probe = ((kind.quality - SmartImageCalibration.probeQualityStep) * 100).rounded() / 100
+        return [probe, kind.quality, retry]
+    }
+
+    /// Hält die Probe alle Gates mit Reserve? Kachel-SSIM mindestens
+    /// `probeWorstTileMargin` über dem Boden, mittleres und Kachel-ΔE
+    /// mindestens `probeDeltaEMargin` unter den Grenzen. Ohne Messwert keine
+    /// Reserve (fail closed).
+    static func probeHasMargin(_ outcome: GateOutcome, kind: Kind) -> Bool {
+        guard outcome.passed,
+              let worst = outcome.measurement.worstTileSSIM,
+              worst >= kind.worstTileFloor + SmartImageCalibration.probeWorstTileMargin
+        else { return false }
+        let margin = SmartImageCalibration.probeDeltaEMargin
+        if let mean = outcome.measurement.meanDeltaE76,
+           mean > SmartImageCalibration.maximumMeanDeltaE76 - margin { return false }
+        if let tile = outcome.maxTileDeltaE76,
+           tile > SmartImageCalibration.maximumTileDeltaE76 - margin { return false }
+        return true
+    }
+
     /// Kandidat (dekodiertes JPEG) gegen die Referenz in derselben Farbsicht,
     /// beide auf dem Ansichtsraster: Katastrophen-Floor + Smart-Zelle der
     /// Klasse (inkl. Farberhalt) + Kachel-SSIM-Boden + ΔE-Grenzen.

@@ -531,6 +531,13 @@ enum CandidateGenerator {
 
     /// Nur Klein und Smart mit Gates: Qualität bleibt im Budget verlustfrei,
     /// feste Custom-Qualitäten und Graustufen-Wandlung behalten ihre Wege.
+    /// s2-speed-q: Beendet ein bestandener Smart-v2-Hebel die Suche des
+    /// Bilds? Nur Smart (dort entstehen die Hebel), Test-Naht über
+    /// `smartV2EarlyReturn == false`.
+    static func smartLeverEndsSearch(_ options: ImageCompressionOptions) -> Bool {
+        SmartImageCalibration.applies(to: options) && options.smartV2EarlyReturn != false
+    }
+
     static func reencodesWithinBudget(_ options: ImageCompressionOptions) -> Bool {
         guard case .adaptive = options.qualityPolicy, !options.forceGrayscale else { return false }
         switch QualityGatePreset(ssimThreshold: options.ssimThreshold) {
@@ -1246,6 +1253,17 @@ enum CandidateGenerator {
                                                     grayscale: grayscale,
                                                     targetImage: targetImage)
 
+            // s2-speed-q (2026-12-06): Hat ein kalibrierter RGB-Hebel (Foto,
+            // Feingrafik 4:4:4, Chart-Palette) sein volles Ansichts-Gate und
+            // Never-Grow gehalten, entfällt die Legacy-Leiter – wie beim
+            // CMYK-Hebel. Trace-Replay: circ1441 110 Legacy-Zeilen nach
+            // bestandenem Hebel für +0,145 % Größe. Der Hebel-Kandidat trägt
+            // Ziel (plannedSize inkl. hardPixelCap), Gate und Never-Grow selbst.
+            if smartLeverPassed, resource.pixelColorSpace.allowsLossyReplacement,
+               CandidateGenerator.smartLeverEndsSearch(options) {
+                return
+            }
+
             // Graustufen angefordert, Bild schon grau, kein Resize nötig.
             // Qualität und Custom (ab 75 %) bleiben hier stehen. Klein, Smart
             // und Custom mit explizit gesenkter Qualität (< 75 %) laufen auch
@@ -1598,12 +1616,13 @@ enum CandidateGenerator {
                                 outcome: nil, note: "decode-failed")
                 return false
             }
-            // Kalibrierte Qualität, bei verfehltem Gate eine Stufe höher.
-            let qualities = [kind.quality,
-                             min(SmartImageCalibration.maximumRetryQuality,
-                                 kind.quality + SmartImageCalibration.retryQualityStep)]
+            // s2-speed-q: zuerst eine Stufe UNTER der kalibrierten Qualität
+            // (nur mit Reserve über allen Gates), dann die kalibrierte, bei
+            // verfehltem Gate eine Stufe höher (`SmartImageLever.qualitySteps`).
+            let qualities = SmartImageLever.qualitySteps(for: kind, options: options)
             var accepted: (quality: Double, data: Data, outcome: SmartImageLever.GateOutcome)?
             for quality in qualities where accepted == nil {
+                let isProbe = quality < kind.quality
                 guard let data = SmartImageLever.encode(working, quality: quality,
                                                         variant: variant) else { break }
                 guard originalBytes < 0 || data.count < originalBytes else {
@@ -1616,10 +1635,12 @@ enum CandidateGenerator {
                         keepSourceValues: LibQPDFPixelSource.keepsSourceValues(resource),
                         gateClass: QualityGateClass(contentClass: contentClass),
                         kind: kind) else { break }
+                let probeHeld = !isProbe || SmartImageLever.probeHasMargin(outcome, kind: kind)
                 traceSmartLever(kind: kind.rawValue, target: target, bytes: data.count,
                                 outcome: outcome,
-                                note: String(format: "q%.2f", quality) + " mask \(policy.note)")
-                if outcome.passed { accepted = (quality, data, outcome) }
+                                note: String(format: "q%.2f", quality) + " mask \(policy.note)"
+                                    + (isProbe ? (probeHeld ? " probe" : " probe-no-margin") : ""))
+                if outcome.passed && probeHeld { accepted = (quality, data, outcome) }
             }
             guard let accepted else { return false }
             let data = accepted.data

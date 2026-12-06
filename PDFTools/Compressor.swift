@@ -375,6 +375,13 @@ struct Compressor {
         let earlyReference = qaValidationHook == nil
             ? EarlyReferenceSnapshot(helperInput.url, isCancelled: isCancelled) : nil
         defer { earlyReference?.cancel() }
+        // s2-speed-q (2026-12-06): Ebenso die Referenzseiten der Render-
+        // Stichprobe, die in JEDER Stichprobe stehen (erste, letzte Seite).
+        // circ1441: 4,5 s der 6,7 s Validierung waren das Rendern der
+        // Original-Titelseite – jetzt parallel zur Kompression.
+        let earlyRender = qaValidationHook == nil
+            ? EarlyReferenceRender(helperInput.url, isCancelled: isCancelled) : nil
+        defer { earlyRender?.finish() }
 
         progress?(0.05, "Analysiere Dokument …")
         let imageOutput = workDir.appendingPathComponent("images.pdf")
@@ -516,7 +523,9 @@ struct Compressor {
                 }
                 let result = PDFValidator.validate(
                     outputURL: url, referenceURL: helperInput.url,
-                    referenceSnapshot: referenceSnapshot, policy: runPolicy,
+                    referenceSnapshot: referenceSnapshot,
+                    referenceRenderCache: earlyRender.map { render in { @Sendable in render.value() } },
+                    policy: runPolicy,
                     isCancelled: isCancelled)
                 if let isCancelled, isCancelled() { throw CancellationError() }
                 return result
@@ -1059,6 +1068,56 @@ private final class MonotonicProgress: @unchecked Sendable {
 /// es beim Verlassen auf – sonst lief der Snapshot nach einem Abbruch, einem
 /// Fehler oder einer entfallenen Validierung weiter und rechnete im Stapel
 /// neben der nächsten Datei.
+/// s2-speed-q: Vorab gerenderte Referenzseiten der Render-Stichprobe (erste
+/// und letzte Seite) in einem eigenen Hilfsprozess, gestartet zu Beginn der
+/// Operation. `value()` liefert den Cache-Ordner (nil, wenn das Vorrendern
+/// scheiterte – dann rendert die Stichprobe wie früher selbst). Der Ordner
+/// gehört der Operation und wird in `finish()` entfernt.
+final class EarlyReferenceRender: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var cancelled = false
+    private var stored: [Int] = []          // gesetzt vor `done.signal()`
+    let directory: URL
+
+    init(_ url: URL, isCancelled: (@Sendable () -> Bool)? = nil) {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdfdownsize-refrender-\(UUID().uuidString)", isDirectory: true)
+        let directory = directory
+        DispatchQueue(label: "pdftools.reference-render", qos: .userInitiated).async {
+            if (try? FileManager.default.createDirectory(at: directory,
+                                                         withIntermediateDirectories: true)) != nil,
+               case .success(let pages) = FrameworkProbe.prerenderReference(
+                   referenceURL: url, pages: [0, -1], directory: directory,
+                   isCancelled: { [self] in self.isCancelled || (isCancelled?() ?? false) }) {
+                self.stored = pages
+            }
+            self.done.signal()
+        }
+    }
+
+    private var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    /// Wartet auf das Vorrendern; nil ohne abgelegte Seiten.
+    func value() -> URL? {
+        done.wait()
+        done.signal()
+        return stored.isEmpty ? nil : directory
+    }
+
+    /// Beendet einen noch laufenden Hilfsprozess, wartet ihn ab und räumt den
+    /// Ordner ab.
+    func finish() {
+        lock.lock(); cancelled = true; lock.unlock()
+        done.wait()
+        done.signal()
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
 final class EarlyReferenceSnapshot: @unchecked Sendable {
     private let done = DispatchSemaphore(value: 0)
     private var result: Result<PDFSemanticSnapshot, Error>?   // gesetzt vor `done.signal()`

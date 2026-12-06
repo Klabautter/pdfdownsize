@@ -235,6 +235,7 @@ enum PDFValidator {
                          referenceURL: URL? = nil,
                          referenceDocument: PDFDocument? = nil,
                          referenceSnapshot: PDFSemanticSnapshot? = nil,
+                         referenceRenderCache: (@Sendable () -> URL?)? = nil,
                          policy: Policy,
                          isCancelled: (@Sendable () -> Bool)? = nil) -> Report {
         // Die Validierung öffnet Dokumente, liest jede Seite und erzeugt bei
@@ -271,7 +272,8 @@ enum PDFValidator {
             guard let pages = policy.renderSamplePages, !pages.isEmpty,
                   let referenceURL else { return nil }
             return RenderSampleJob(referenceURL: referenceURL, outputURL: outputURL,
-                                   pages: pages, isCancelled: isCancelled)
+                                   pages: pages, referenceCache: referenceRenderCache,
+                                   isCancelled: isCancelled)
         }()
         defer { renderJob?.abandon() }
 
@@ -533,12 +535,18 @@ enum PDFValidator {
         private var result: Result<[RenderSampleMeasurement], FrameworkProbe.Failure>?
 
         init(referenceURL: URL, outputURL: URL, pages: [Int],
+             referenceCache: (@Sendable () -> URL?)? = nil,
              isCancelled: (@Sendable () -> Bool)?) {
             // Eigene serielle Queue (Overcommit-Pool), wie die übrigen
             // blockierenden Hintergrundjobs (CompressionPlanner, C4).
             DispatchQueue(label: "pdftools.render-sample", qos: .userInitiated).async {
+                // s2-speed-q: Die vorab gerenderten Referenzseiten abholen
+                // (wartet höchstens, bis der frühe Hilfsprozess fertig ist –
+                // seine Arbeit müsste sonst hier wiederholt werden).
+                let cache = referenceCache?()
                 let outcome = FrameworkProbe.renderSample(
                     referenceURL: referenceURL, outputURL: outputURL, pages: pages,
+                    referenceCache: cache,
                     isCancelled: { [self] in self.isAbandoned || (isCancelled?() ?? false) })
                 self.lock.lock(); self.result = outcome; self.lock.unlock()
                 self.done.signal()
@@ -616,16 +624,47 @@ enum PDFValidator {
         }
     }
 
+    /// Gleichzeitig gerenderte Stichprobenseiten im Hilfsprozess
+    /// (s2-speed-q, 2026-12-06). Vorher lief die Stichprobe Seite für Seite
+    /// seriell; jede Seite ist aber unabhängig (eigene CGPDFDocument-
+    /// Instanzen je Seite, keine geteilten Zustände). Drei Seiten halten bei
+    /// 12-MP-Plakaten rund 300 MB – derselbe Rahmen wie die Snapshot-Worker.
+    static let renderSampleWorkers = 3
+
     /// Rendert und misst die Stichprobenseiten – läuft im Hilfsprozess
     /// (`ProbeMode`). nil, wenn sich eines der Dokumente nicht öffnen lässt.
     /// `onPage` meldet Beginn und Ende je Seite an den Aufrufer.
+    ///
+    /// `referenceCache`: Ordner mit vorab gerenderten Referenzseiten
+    /// (`RenderReferenceCache`, früh und parallel zur Kompression erzeugt).
+    /// Eine Datei wird nur verwendet, wenn ihr Raster exakt der Geometrie
+    /// entspricht, die hier gerendert würde – sonst wird live gerendert. Die
+    /// Messung selbst ist unverändert und bitgleich.
     static func measureRenderSample(referenceURL: URL, outputURL: URL, pages: [Int],
+                                    referenceCache: URL? = nil,
                                     onPage: PDFSemanticSnapshot.PageProgress? = nil) -> [RenderSampleMeasurement]? {
         guard let source = CGPDFDocument(referenceURL as CFURL),
               let output = CGPDFDocument(outputURL as CFURL) else { return nil }
-        var result: [RenderSampleMeasurement] = []
-        for index in pages where index < source.numberOfPages && index < output.numberOfPages {
-            autoreleasepool {
+        let valid = pages.filter { $0 < source.numberOfPages && $0 < output.numberOfPages }
+        let measured: [RenderSampleMeasurement] = ParallelWork.map(
+            count: valid.count, limit: renderSampleWorkers) { slot in
+            let index = valid[slot]
+            // Je Seite eigene Instanzen: CGPDFDocument ist nicht als
+            // parallel benutzbar dokumentiert; getrennte Instanzen schon.
+            guard let source = CGPDFDocument(referenceURL as CFURL),
+                  let output = CGPDFDocument(outputURL as CFURL) else {
+                return RenderSampleMeasurement(page: index, comparable: false)
+            }
+            return measureRenderSamplePage(source: source, output: output, index: index,
+                                           referenceCache: referenceCache, onPage: onPage)
+        }
+        return measured
+    }
+
+    private static func measureRenderSamplePage(source: CGPDFDocument, output: CGPDFDocument,
+                                                index: Int, referenceCache: URL?,
+                                                onPage: PDFSemanticSnapshot.PageProgress?) -> RenderSampleMeasurement {
+        autoreleasepool {
                 // Das Zeitlimit je Seite gilt dem RENDERN (CoreGraphics kann
                 // hängen). Das Messen danach ist eigener Code und zählt nicht
                 // dazu: Im Debug-Build braucht es an einer 12-MP-Seite allein
@@ -637,7 +676,9 @@ enum PDFValidator {
                    // Weicht die Seitengröße der Ausgabe ab, entstehen
                    // verschieden große Raster – das bleibt ein Befund.
                    let scale = renderSampleScale(for: sourcePage.getBoxRect(.cropBox)),
-                   let reference = renderPage(source, index: index, scale: scale),
+                   let reference = cachedReference(referenceCache, source: source,
+                                                   index: index, scale: scale)
+                                   ?? renderPage(source, index: index, scale: scale),
                    let candidate = renderPage(output, index: index, scale: scale) {
                     rendered = (reference, candidate)
                 }
@@ -645,9 +686,15 @@ enum PDFValidator {
                 guard let (reference, candidate) = rendered,
                       reference.width == candidate.width, reference.height == candidate.height
                 else {
-                    result.append(RenderSampleMeasurement(page: index, comparable: false))
-                    return
+                    return RenderSampleMeasurement(page: index, comparable: false)
                 }
+                return measureRendered(reference: reference, candidate: candidate, index: index)
+        }
+    }
+
+    /// Die Messung zweier gerenderter Seiten (unverändert aus der früheren
+    /// seriellen Schleife herausgelöst).
+    static func measureRendered(reference: CGImage, candidate: CGImage, index: Int) -> RenderSampleMeasurement {
                 let census = ChromaCensus.of(reference)
                 let edge = max(reference.width, reference.height)
                 guard let refSample = QualityGates.sample(reference, maxEdge: edge, census: census),
@@ -655,8 +702,7 @@ enum PDFValidator {
                       let measurement = QualityGates.measure(reference: refSample, candidate: outSample)
                 else {
                     // Zu klein zum Messen (unter 8 px): vergleichbar, ohne Werte.
-                    result.append(RenderSampleMeasurement(page: index, comparable: true))
-                    return
+                    return RenderSampleMeasurement(page: index, comparable: true)
                 }
                 // Große Seiten zusätzlich auf dem geeichten Raster
                 // (`renderSampleCalibratedEdge`):
@@ -675,18 +721,116 @@ enum PDFValidator {
                 let chromaRetention = colorSamples.0.isColor
                     ? QualityGates.peakChromaRetention(reference: colorSamples.0, candidate: colorSamples.1)
                     : nil
-                result.append(RenderSampleMeasurement(
+                return RenderSampleMeasurement(
                     page: index, comparable: true,
                     structureSSIM: structureSSIM.isFinite ? structureSSIM : nil,
-                    chromaRetention: chromaRetention.flatMap { $0.isFinite ? $0 : nil }))
-            }
-        }
-        return result
+                    chromaRetention: chromaRetention.flatMap { $0.isFinite ? $0 : nil })
     }
 
-    /// Seite im Maßstab `scale` (Pixel je Punkt) auf Weiß, Rotation über die
-    /// Zeichenmatrix.
-    private static func renderPage(_ document: CGPDFDocument, index: Int, scale: Double) -> CGImage? {
+    // MARK: Vorab gerenderte Referenzseiten (s2-speed-q, 2026-12-06)
+
+    /// Die Referenz der Render-Stichprobe hängt nur an der Quelle. Erste und
+    /// letzte Seite stehen in JEDER Stichprobe (`renderSamplePages`); sie
+    /// werden deshalb gleich zu Beginn der Operation – parallel zur
+    /// Kompression – im Hilfsprozess gerendert und als Rohraster abgelegt.
+    /// circ1441: das Rendern der Original-Titelseite allein kostete 4,5 s
+    /// der 6,7 s Validierung. Gemessen wird danach exakt wie vorher.
+    ///
+    /// `pages`: 0-basiert; negative Werte zählen vom Ende (-1 = letzte Seite).
+    /// Liefert die abgelegten Seiten (0-basiert) oder nil, wenn die Quelle
+    /// nicht zu öffnen ist.
+    static func prerenderReference(referenceURL: URL, pages: [Int], into directory: URL,
+                                   onPage: PDFSemanticSnapshot.PageProgress? = nil) -> [Int]? {
+        guard let probe = CGPDFDocument(referenceURL as CFURL) else { return nil }
+        let count = probe.numberOfPages
+        let resolved = Array(Set(pages.map { $0 < 0 ? count + $0 : $0 }
+            .filter { $0 >= 0 && $0 < count })).sorted()
+        let stored: [Int?] = ParallelWork.map(count: resolved.count, limit: renderSampleWorkers) { slot in
+            let index = resolved[slot]
+            guard let source = CGPDFDocument(referenceURL as CFURL) else { return nil }
+            return autoreleasepool {
+                onPage?(true, index)
+                defer { onPage?(false, index) }
+                guard let page = source.page(at: index + 1),
+                      let scale = renderSampleScale(for: page.getBoxRect(.cropBox)),
+                      let image = renderPage(source, index: index, scale: scale),
+                      RenderReferenceCache.store(image, directory: directory, page: index)
+                else { return nil }
+                return index
+            }
+        }
+        return stored.compactMap { $0 }
+    }
+
+    private static func cachedReference(_ directory: URL?, source: CGPDFDocument,
+                                        index: Int, scale: Double) -> CGImage? {
+        guard let directory,
+              let extent = renderExtent(source, index: index, scale: scale) else { return nil }
+        return RenderReferenceCache.load(directory: directory, page: index,
+                                         width: extent.width, height: extent.height)
+    }
+
+    /// Rasterformat exakt wie `renderPage` (8 bpc RGBX, DeviceRGB,
+    /// noneSkipLast). Datei: 4 Byte Kennung, Breite, Höhe, Zeilenlänge,
+    /// BitmapInfo (je UInt32 LE), danach die Pixel. Atomar geschrieben – ein
+    /// abgebrochener Schreibvorgang hinterlässt keine halbe Datei.
+    enum RenderReferenceCache {
+        static let magic: [UInt8] = Array("PDR1".utf8)
+        static let headerBytes = 20
+
+        static func fileURL(directory: URL, page: Int) -> URL {
+            directory.appendingPathComponent("page-\(page).rgbx")
+        }
+
+        @discardableResult
+        static func store(_ image: CGImage, directory: URL, page: Int) -> Bool {
+            guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+                  image.bitmapInfo.rawValue == CGImageAlphaInfo.noneSkipLast.rawValue,
+                  image.colorSpace == CGColorSpaceCreateDeviceRGB(),
+                  let data = image.dataProvider?.data,
+                  CFDataGetLength(data) >= image.bytesPerRow * image.height else { return false }
+            var file = Data(magic)
+            for value in [image.width, image.height, image.bytesPerRow, Int(image.bitmapInfo.rawValue)] {
+                var le = UInt32(truncatingIfNeeded: value).littleEndian
+                withUnsafeBytes(of: &le) { file.append(contentsOf: $0) }
+            }
+            file.append(CFDataGetBytePtr(data), count: image.bytesPerRow * image.height)
+            do {
+                try file.write(to: fileURL(directory: directory, page: page), options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        static func load(directory: URL, page: Int, width: Int, height: Int) -> CGImage? {
+            guard let file = try? Data(contentsOf: fileURL(directory: directory, page: page),
+                                       options: .mappedIfSafe),
+                  file.count >= headerBytes, Array(file.prefix(4)) == magic else { return nil }
+            func field(_ i: Int) -> Int {
+                var value: UInt32 = 0
+                _ = withUnsafeMutableBytes(of: &value) {
+                    file.copyBytes(to: $0, from: (4 + i * 4)..<(8 + i * 4))
+                }
+                return Int(UInt32(littleEndian: value))
+            }
+            let w = field(0), h = field(1), rowBytes = field(2), info = field(3)
+            guard w == width, h == height, rowBytes >= w * 4,
+                  info == Int(CGImageAlphaInfo.noneSkipLast.rawValue),
+                  file.count == headerBytes + rowBytes * h,
+                  let provider = CGDataProvider(data: file.subdata(in: headerBytes..<file.count) as CFData)
+            else { return nil }
+            return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: rowBytes, space: CGColorSpaceCreateDeviceRGB(),
+                           bitmapInfo: CGBitmapInfo(rawValue: UInt32(info)),
+                           provider: provider, decode: nil, shouldInterpolate: true,
+                           intent: .defaultIntent)
+        }
+    }
+
+    /// Rastergröße, die `renderPage` für diese Seite erzeugt (nil = kein Raster).
+    private static func renderExtent(_ document: CGPDFDocument, index: Int,
+                                     scale: Double) -> (width: Int, height: Int)? {
         guard let page = document.page(at: index + 1) else { return nil }
         let box = page.getBoxRect(.cropBox)
         let rotated = page.rotationAngle % 180 != 0
@@ -694,8 +838,18 @@ enum PDFValidator {
               let rawH = PixelExtent.edge(Double(rotated ? box.width : box.height), scale: scale)
         else { return nil }
         let w = max(8, rawW), h = max(8, rawH)
-        guard w * h <= maximumRenderSamplePixels,
-              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+        guard w * h <= maximumRenderSamplePixels else { return nil }
+        return (w, h)
+    }
+
+    /// Seite im Maßstab `scale` (Pixel je Punkt) auf Weiß, Rotation über die
+    /// Zeichenmatrix.
+    static func renderPage(_ document: CGPDFDocument, index: Int, scale: Double) -> CGImage? {
+        guard let page = document.page(at: index + 1),
+              let (w, h) = renderExtent(document, index: index, scale: scale) else { return nil }
+        let box = page.getBoxRect(.cropBox)
+        let rotated = page.rotationAngle % 180 != 0
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         else { return nil }

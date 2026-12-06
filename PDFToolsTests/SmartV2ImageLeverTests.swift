@@ -116,13 +116,13 @@ import CoreGraphics
 
     /// Rauschiges RGB-Foto (Flate) als einziges Seitenbild, platziert in Punkten.
     private func rgbPhotoPDF(name: String, width: Int, height: Int,
-                             placed: (Double, Double)) throws -> URL {
+                             placed: (Double, Double), noise: Int = 16) throws -> URL {
         var samples = [UInt8](repeating: 0, count: width * height * 3)
         var seed: UInt32 = 12345
         for y in 0..<height {
             for x in 0..<width {
                 seed = seed &* 1103515245 &+ 12345
-                let n = Int(seed >> 27) - 16
+                let n = (Int(seed >> 27) - 16) * noise / 16
                 let i = (y * width + x) * 3
                 let fx = Double(x) / Double(width), fy = Double(y) / Double(max(height, 1))
                 samples[i] = UInt8(clamping: Int(60 + 120 * fx) + n)
@@ -380,5 +380,107 @@ import CoreGraphics
         // Unter 150 ppi: Originalraster.
         let native = SmartImageLever.viewSize(for: resource(space: .deviceRGB, placedPoints: 700))
         #expect(native == PixelSize(width: 1200, height: 900))
+    }
+
+    // MARK: - s2-speed-q: Qualität je Bild + früher Ausstieg
+
+    @Test func qualityStepsProbeBelowCalibratedFirst() {
+        func same(_ a: [Double], _ b: [Double]) -> Bool {
+            a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 1e-9 }
+        }
+        #expect(same(SmartImageLever.qualitySteps(for: .photo, options: .smart), [0.74, 0.80, 0.86]))
+        #expect(same(SmartImageLever.qualitySteps(for: .fineGraphic, options: .smart), [0.76, 0.82, 0.88]))
+        #expect(same(SmartImageLever.qualitySteps(for: .cmykToSRGB, options: .smart), [0.76, 0.82, 0.88]))
+        var off = ImageCompressionOptions.smart
+        off.smartV2QualityProbe = false
+        #expect(same(SmartImageLever.qualitySteps(for: .photo, options: off), [0.80, 0.86]),
+                "Test-Naht: ohne Probe exakt die v2-1-Reihenfolge")
+    }
+
+    private func outcome(worst: Double?, meanDE: Double?, tileDE: Double?,
+                         passed: Bool = true) -> SmartImageLever.GateOutcome {
+        var m = QualityGateMeasurement(globalSSIM: 0.98, p05TileSSIM: 0.95,
+                                       edgeWeightedScore: 0.95, textRegionScore: nil,
+                                       meanDeltaE76: meanDE, psnr: 40, tileSSIMs: [],
+                                       tileGrid: 8, isColor: meanDE != nil)
+        m.worstTileSSIM = worst
+        return SmartImageLever.GateOutcome(measurement: m, maxTileDeltaE76: tileDE,
+                                           passed: passed, failure: passed ? nil : "x")
+    }
+
+    @Test func probeNeedsMarginAboveEveryGate() {
+        let floor = SmartImageLever.Kind.photo.worstTileFloor
+        let margin = SmartImageCalibration.probeWorstTileMargin
+        #expect(SmartImageLever.probeHasMargin(outcome(worst: floor + margin, meanDE: 2, tileDE: 3), kind: .photo))
+        #expect(!SmartImageLever.probeHasMargin(outcome(worst: floor + margin - 0.001, meanDE: 2, tileDE: 3), kind: .photo),
+                "Knapp über dem Boden reicht für die Probe nicht")
+        #expect(!SmartImageLever.probeHasMargin(outcome(worst: nil, meanDE: 2, tileDE: 3), kind: .photo),
+                "Ohne Kachelwert keine Reserve (fail closed)")
+        #expect(!SmartImageLever.probeHasMargin(outcome(worst: 0.99, meanDE: 5.5, tileDE: 3), kind: .photo))
+        #expect(!SmartImageLever.probeHasMargin(outcome(worst: 0.99, meanDE: 2, tileDE: 7.5), kind: .photo))
+        #expect(!SmartImageLever.probeHasMargin(outcome(worst: 0.99, meanDE: 2, tileDE: 3, passed: false), kind: .photo))
+        // Feingrafik: eigener (niedrigerer) Boden.
+        let fine = SmartImageLever.Kind.fineGraphic.worstTileFloor
+        #expect(SmartImageLever.probeHasMargin(outcome(worst: fine + margin, meanDE: nil, tileDE: nil), kind: .fineGraphic))
+    }
+
+    /// Ein bestandener Foto-Hebel beendet die Suche: kein Legacy-JPEG-Leiter-
+    /// Kandidat mehr, der Hebel bleibt gewählt, Never-Grow und Gate gelten.
+    @Test(.hangGuard) func passingPhotoLeverSkipsLegacyLadder() throws {
+        let url = try rgbPhotoPDF(name: "smartv2-early", width: 1600, height: 1200,
+                                  placed: (400, 300), noise: 3)
+        defer { try? FileManager.default.removeItem(at: url) }
+        func run(_ options: ImageCompressionOptions) throws -> (candidates: Int, lever: Bool, bytes: Int) {
+            let out = PDFFixtures.fixtureURL(prefix: "smartv2-early-out")
+            defer { try? FileManager.default.removeItem(at: out) }
+            var full = CompressionOptions.smart
+            full.image = options
+            let outcome = try CompressionPipeline.run(inputURL: url, outputURL: out, options: full)
+            let candidates = outcome.plan.candidateSets.map { $0.candidates.count }.reduce(0, +)
+            let lever = outcome.plan.actions.contains {
+                if case .jpeg(_, _, _, _, _, _, _, _?) = $0 { return true }
+                return false
+            }
+            return (candidates, lever, Int(Compressor.fileSize(of: out)))
+        }
+        var legacy = ImageCompressionOptions.smart
+        legacy.smartV2EarlyReturn = false
+        let early = try run(.smart)
+        let full = try run(legacy)
+        #expect(early.lever, "Der Foto-Hebel muss gewählt sein")
+        #expect(early.candidates < full.candidates,
+                "Früher Ausstieg ohne Wirkung: \(early.candidates) vs \(full.candidates)")
+        #expect(early.bytes < Compressor.fileSize(of: url), "Never-Grow")
+        // Die Legacy-Leiter darf auf 150 ppi fallen, der Hebel bleibt bei
+        // 165 ppi: auf diesem winzigen synthetischen Bild (9 KB) ≈ 6 %.
+        // Korpus (Trace-Replay circ1441): +0,145 %.
+        #expect(Double(early.bytes) <= Double(full.bytes) * 1.10,
+                "Früher Ausstieg darf kaum Größe kosten: \(early.bytes) vs \(full.bytes)")
+    }
+
+    /// Die Probe wählt nie eine Qualität, die das Gate (mit Reserve) nicht
+    /// hält, und wird nie größer als v2-1 (feste kalibrierte Qualität).
+    @Test(.hangGuard) func qualityProbeNeverGrowsAndKeepsGate() throws {
+        let url = try rgbPhotoPDF(name: "smartv2-probe", width: 1600, height: 1200,
+                                  placed: (400, 300), noise: 3)
+        defer { try? FileManager.default.removeItem(at: url) }
+        func leverQuality(_ options: ImageCompressionOptions) throws -> (Double, Int)? {
+            let out = PDFFixtures.fixtureURL(prefix: "smartv2-probe-out")
+            defer { try? FileManager.default.removeItem(at: out) }
+            var full = CompressionOptions.smart
+            full.image = options
+            let outcome = try CompressionPipeline.run(inputURL: url, outputURL: out, options: full)
+            for action in outcome.plan.actions {
+                if case .jpeg(_, _, let q, _, _, _, let expected, _?) = action { return (q, expected) }
+            }
+            return nil
+        }
+        var v21 = ImageCompressionOptions.smart
+        v21.smartV2QualityProbe = false
+        let probe = try #require(try leverQuality(.smart))
+        let fixed = try #require(try leverQuality(v21))
+        #expect(fixed.0 == SmartImageCalibration.photoQuality)
+        #expect([0.74, 0.80, 0.86].contains { abs($0 - probe.0) < 1e-9 })
+        #expect(probe.1 <= fixed.1, "Probe größer als die feste Qualität: \(probe.1) vs \(fixed.1)")
     }
 }

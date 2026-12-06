@@ -97,16 +97,36 @@ enum FrameworkProbe {
     /// Render-Stichprobe: Messwerte je Seite, oder der Grund, warum es keine gibt.
     static func renderSample(referenceURL: URL, outputURL: URL,
                              pages: [Int],
+                             referenceCache: URL? = nil,
                              isCancelled: (@Sendable () -> Bool)? = nil) -> Result<[PDFValidator.RenderSampleMeasurement], Failure> {
         let list = pages.map(String.init).joined(separator: ",")
         let reference = readableForHelper(referenceURL)
         let output = readableForHelper(outputURL)
         defer { reference.cleanup(); output.cleanup() }
-        return run(["render", reference.url.path, output.url.path, list],
+        return run(["render", reference.url.path, output.url.path, list]
+                       + (referenceCache.map { [$0.path] } ?? []),
                    pageTimeout: PDFValidator.renderSampleTimeout,
                    isCancelled: isCancelled)
             .flatMap { data in
                 guard let pages = try? JSONDecoder().decode([PDFValidator.RenderSampleMeasurement].self, from: data)
+                else { return .failure(.noResult) }
+                return .success(pages)
+            }
+    }
+
+    /// s2-speed-q: Referenzseiten der Render-Stichprobe vorab rendern und in
+    /// `directory` ablegen (`PDFValidator.prerenderReference`). Liefert die
+    /// abgelegten Seiten (0-basiert). Negative Seiten zählen vom Ende.
+    static func prerenderReference(referenceURL: URL, pages: [Int], directory: URL,
+                                   isCancelled: (@Sendable () -> Bool)? = nil) -> Result<[Int], Failure> {
+        let list = pages.map(String.init).joined(separator: ",")
+        let reference = readableForHelper(referenceURL)
+        defer { reference.cleanup() }
+        return run(["render-reference", reference.url.path, list, directory.path],
+                   pageTimeout: PDFValidator.renderSampleTimeout,
+                   isCancelled: isCancelled)
+            .flatMap { data in
+                guard let pages = try? JSONDecoder().decode([Int].self, from: data)
                 else { return .failure(.noResult) }
                 return .success(pages)
             }

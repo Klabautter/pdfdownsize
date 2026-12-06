@@ -4,7 +4,8 @@ import Foundation
 /// Masterplan N16: Einstieg des Hilfsprozesses (siehe `FrameworkProbe`).
 ///
 ///     PDFdownsize --probe snapshot <pdf> <pdfKit|merged> <ergebnis.json>
-///     PDFdownsize --probe render <referenz.pdf> <ausgabe.pdf> <seiten,kommagetrennt> <ergebnis.json>
+///     PDFdownsize --probe render <referenz.pdf> <ausgabe.pdf> <seiten,kommagetrennt> [<referenz-cache>] <ergebnis.json>
+///     PDFdownsize --probe render-reference <referenz.pdf> <seiten,kommagetrennt> <cache-ordner> <ergebnis.json>
 ///
 /// Läuft, bevor irgendetwas von der Oberfläche entsteht (`PDFdownsizeMain`):
 /// kein Fenster, kein Dock-Symbol, kein Netz, kein Zustand. Auf der
@@ -72,14 +73,25 @@ enum ProbeMode {
                 return FrameworkProbe.ExitCode.internalError
             }
         case "render":
-            guard arguments.count == 5 else { return FrameworkProbe.ExitCode.usage }
+            // Optional vor der Ergebnisdatei: Ordner vorab gerenderter Referenzseiten.
+            guard arguments.count == 5 || arguments.count == 6 else { return FrameworkProbe.ExitCode.usage }
             let pages = arguments[3].split(separator: ",").compactMap { Int($0) }
+            let cache = arguments.count == 6 ? URL(fileURLWithPath: arguments[4], isDirectory: true) : nil
             guard let measurements = PDFValidator.measureRenderSample(
                 referenceURL: URL(fileURLWithPath: arguments[1]),
                 outputURL: URL(fileURLWithPath: arguments[2]),
-                pages: pages, onPage: pageProgress)
+                pages: pages, referenceCache: cache, onPage: pageProgress)
             else { return FrameworkProbe.ExitCode.unreadable }
-            return write(measurements, to: arguments[4])
+            return write(measurements, to: arguments[arguments.count - 1])
+        case "render-reference":
+            guard arguments.count == 5 else { return FrameworkProbe.ExitCode.usage }
+            let pages = arguments[2].split(separator: ",").compactMap { Int($0) }
+            guard let stored = PDFValidator.prerenderReference(
+                referenceURL: URL(fileURLWithPath: arguments[1]), pages: pages,
+                into: URL(fileURLWithPath: arguments[3], isDirectory: true),
+                onPage: pageProgress)
+            else { return FrameworkProbe.ExitCode.unreadable }
+            return write(stored, to: arguments[4])
         default:
             return FrameworkProbe.ExitCode.usage
         }
