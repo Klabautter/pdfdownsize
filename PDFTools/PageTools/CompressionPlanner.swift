@@ -42,6 +42,9 @@ protocol ImagePixelSource: Sendable {
     /// Streams neu. `nil` = nicht lieferbar (Barriere = Originalgröße).
     func decodedStreamData(for resource: PDFImageResource) -> Data?
 
+    /// Unscaled 8-bit alpha; nil for absent/unsupported masks (fail closed).
+    func softMask(for resource: PDFImageResource) -> (data: Data, width: Int, height: Int)?
+
     /// V2-Maps-Perf – kanonische Dekodier-Ebene für den Raster-Cache
     /// (PixelDecodeCache): Ebene 0 = volle Dekodierung; Quellen mit eigenem
     /// Reduktionsweg (JPX cp_reduce) nennen die Reduktionsstufe. Der Wert
@@ -71,6 +74,8 @@ extension ImagePixelSource {
     func rawImageData(for resource: PDFImageResource) -> Data? { nil }
 
     func decodedStreamData(for resource: PDFImageResource) -> Data? { nil }
+
+    func softMask(for resource: PDFImageResource) -> (data: Data, width: Int, height: Int)? { nil }
 
     /// V2-Maps-Perf – kanonische Dekodier-Ebene für den Raster-Cache
     /// (PixelDecodeCache): Ebene 0 = volle Dekodierung; Quellen mit eigenem

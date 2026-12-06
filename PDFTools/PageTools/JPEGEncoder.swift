@@ -132,6 +132,23 @@ enum JPEGEncoder {
         return Data(bytes: buffer, count: outLen)
     }
 
+    /// Strict graphics candidate: 4:4:4, no backend fallback, source-space bytes.
+    static func encode444(_ prepared: PreparedPixels, quality: Double) -> Data? {
+        var out: UnsafeMutablePointer<UInt8>?
+        var count = 0
+        let rc = prepared.pixels.withUnsafeBytes { raw -> Int32 in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return Int32(PDFCORE_ERR_INTERNAL.rawValue)
+            }
+            return pdfcore_jpeg_encode_ex(base, raw.count, Int32(prepared.width),
+                Int32(prepared.height), Int32(prepared.components),
+                Int32((quality * 100).rounded()), 0, 1, &out, &count)
+        }
+        defer { if let out { free(out) } }
+        guard rc == PDFCORE_OK.rawValue, let out, count > 0 else { return nil }
+        return Data(bytes: out, count: count)
+    }
+
     /// Verlustfreier JPEG-Repack (jpegtran-Semantik) über die Bridge.
     /// `progressive: false` setzt nur optimierte Huffman-Tabellen neu
     /// (Baseline) – für den „Maximale Kompatibilität"-Preset.

@@ -4930,6 +4930,72 @@ int pdfcore_get_image_icc_profile(pdfcore_document_t *doc, int obj, int gen,
     PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
 }
 
+int pdfcore_get_image_soft_mask(pdfcore_document_t *doc, int obj, int gen,
+                                unsigned char **out, size_t *out_len,
+                                int *width, int *height)
+{
+    PDFCORE_GUARD_BEGIN
+    if (!doc || !out || !out_len || !width || !height) { return PDFCORE_ERR_INTERNAL; }
+    *out = nullptr; *out_len = 0; *width = 0; *height = 0;
+    QPDFObjectHandle image = find_image_object(doc->qpdf, obj, gen);
+    if (!image.isStream()) { return PDFCORE_ERR_CHECK_FAILED; }
+    QPDFObjectHandle mask = image.getDict().getKey("/SMask");
+    if (!mask.isStream()) { return PDFCORE_ERR_CHECK_FAILED; }
+    QPDFObjectHandle md = mask.getDict();
+    // /Matte bedeutet vorgemischte Farben – transparente Pixel nicht anrühren.
+    if (md.hasKey("/Matte") || md.hasKey("/SMask") || md.hasKey("/Mask")
+        || !md.getKey("/ColorSpace").isName()
+        || md.getKey("/ColorSpace").getName() != "/DeviceGray") {
+        return PDFCORE_ERR_CHECK_FAILED;
+    }
+    QPDFObjectHandle mw = md.getKey("/Width");
+    QPDFObjectHandle mh = md.getKey("/Height");
+    QPDFObjectHandle bpc = md.getKey("/BitsPerComponent");
+    if (!mw.isInteger() || !mh.isInteger() || !bpc.isInteger()
+        || bpc.getIntValue() != 8) {
+        return PDFCORE_ERR_CHECK_FAILED;
+    }
+    if (mw.getIntValue() <= 0 || mh.getIntValue() <= 0
+        || mw.getIntValue() > 8000000 || mh.getIntValue() > 8000000
+        || mw.getIntValue() * mh.getIntValue() > 8000000) {
+        return PDFCORE_ERR_CHECK_FAILED;
+    }
+    int const w = static_cast<int>(mw.getIntValue());
+    int const h = static_cast<int>(mh.getIntValue());
+    if (w <= 0 || h <= 0) { return PDFCORE_ERR_CHECK_FAILED; }
+    // Nicht-triviale /Decode-Arrays auf der Maske (z. B. [1 0]) überspringen.
+    QPDFObjectHandle dec = md.getKey("/Decode");
+    if (!dec.isNull() && !dec.isArray()) { return PDFCORE_ERR_CHECK_FAILED; }
+    if (dec.isArray()) {
+        if (dec.getArrayNItems() != 2
+            || !dec.getArrayItem(0).isNumber()
+            || !dec.getArrayItem(1).isNumber()
+            || dec.getArrayItem(0).getNumericValue() != 0.0
+            || dec.getArrayItem(1).getNumericValue() != 1.0) {
+            return PDFCORE_ERR_CHECK_FAILED;
+        }
+    }
+    size_t const expected = static_cast<size_t>(w) * static_cast<size_t>(h);
+    Pl_Buffer buf("smask-read");
+    Pl_Limit limit("smask-limit", &buf, pdfcore_decode_limit(mask));
+    bool attempted = false;
+    if (!mask.pipeStreamData(&limit, &attempted, 0, qpdf_dl_all,
+                             /*suppress_warnings=*/true, false)
+        || !attempted) {
+        return PDFCORE_ERR_CHECK_FAILED;
+    }
+    std::unique_ptr<Buffer> data(buf.getBuffer());
+    if (!data || data->getSize() != expected) { return PDFCORE_ERR_CHECK_FAILED; }
+    *out = static_cast<unsigned char*>(std::malloc(expected));
+    if (!*out) { return PDFCORE_ERR_INTERNAL; }
+    std::memcpy(*out, data->getBuffer(), expected);
+    *out_len = expected;
+    *width = w;
+    *height = h;
+    return PDFCORE_OK;
+    PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
+}
+
 int pdfcore_get_image_object_data(pdfcore_document_t *doc,
                                   int obj_number, int generation,
                                   int decoded,
@@ -5297,7 +5363,7 @@ int pdfcore_jpeg_repack(const unsigned char *jpeg, size_t jpeg_len,
 
 static int jpeg_encode_impl(const unsigned char *pixels, size_t pixels_len,
                             int width, int height, int components,
-                            int quality, int fast_mode,
+                            int quality, int fast_mode, int chroma_444,
                             unsigned char **out, size_t *out_len)
 {
     if (!pixels || !out || !out_len) { return PDFCORE_ERR_INTERNAL; }
@@ -5337,6 +5403,10 @@ static int jpeg_encode_impl(const unsigned char *pixels, size_t pixels_len,
     cinfo.input_components = components;
     cinfo.in_color_space = components == 1 ? JCS_GRAYSCALE : JCS_RGB;
     jpeg_set_defaults(&cinfo);
+    if (chroma_444 && components == 3) {
+        cinfo.comp_info[0].h_samp_factor = 1;
+        cinfo.comp_info[0].v_samp_factor = 1;
+    }
     if (fast_mode >= 1) {
         jpeg_c_set_bool_param(&cinfo, JBOOLEAN_OPTIMIZE_SCANS, FALSE);
         cinfo.scan_info = nullptr;
@@ -5375,7 +5445,7 @@ int pdfcore_jpeg_encode(const unsigned char *pixels, size_t pixels_len,
 {
     PDFCORE_GUARD_BEGIN
     return jpeg_encode_impl(pixels, pixels_len, width, height, components,
-                            quality, 0, out, out_len);
+                            quality, 0, 0, out, out_len);
     PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
 }
 
@@ -5386,7 +5456,19 @@ int pdfcore_jpeg_encode_fast(const unsigned char *pixels, size_t pixels_len,
 {
     PDFCORE_GUARD_BEGIN
     return jpeg_encode_impl(pixels, pixels_len, width, height, components,
-                            quality, fast_mode < 1 ? 1 : fast_mode, out, out_len);
+                            quality, fast_mode < 1 ? 1 : fast_mode, 0, out, out_len);
+    PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
+}
+
+int pdfcore_jpeg_encode_ex(const unsigned char *pixels, size_t pixels_len,
+                           int width, int height, int components,
+                           int quality, int fast_mode, int chroma_444,
+                           unsigned char **out, size_t *out_len)
+{
+    PDFCORE_GUARD_BEGIN
+    return jpeg_encode_impl(pixels, pixels_len, width, height, components,
+                            quality, fast_mode < 0 ? 0 : fast_mode,
+                            chroma_444 != 0 ? 1 : 0, out, out_len);
     PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
 }
 

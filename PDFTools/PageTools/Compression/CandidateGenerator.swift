@@ -1166,6 +1166,8 @@ enum CandidateGenerator {
                 return
             }
 
+            addLosslessImageJPEG(imageClass: imageClass)
+
             // ICC-Profil OHNE JPEG-Quelle: verlustfrei verkleinern, Profil
             // bleibt (derselbe Pfad wie Legacy, als Kandidat). Ist Graustufen
             // angefordert, wird auch hier nach Grau gewandelt – vorher
@@ -1960,6 +1962,8 @@ enum CandidateGenerator {
                         row["delta_e"] = m.meanDeltaE76
                         row["peak_delta_e"] = m.peakDeltaE76
                         row["peak_chroma_retention"] = m.peakChromaRetention
+                        row["worst_tile"] = m.worstTileSSIM
+                        row["worst_edge_tile"] = m.worstEdgeTileSSIM
                         if m.psnr.isFinite { row["psnr"] = m.psnr }
                     }
                 }
@@ -2059,6 +2063,35 @@ enum CandidateGenerator {
                                                    imageClass: gateClass),
                     imageClass: gateClass,
                     minimumSSIM: minimumSSIM)
+            }
+        }
+
+        /// Separate opt-in route: never changes quality/custom, resolution or the
+        /// existing lossless contenders. The optimizer still chooses the smallest.
+        private mutating func addLosslessImageJPEG(imageClass: ImageClass) {
+            guard hasSearchBudget, !cancelled,
+                  LosslessImageJPEG.eligible(resource, options: options,
+                                             graphics: imageClass == .graphics) else { return }
+            // KEEP may beat a lossless resize on fine diagrams. Comparing only
+            // to a target-DPI raster hid wire-grid damage: this route must keep
+            // native resolution and compare directly against native samples.
+            let native = PixelSize(width: resource.width, height: resource.height)
+            guard CompressionPlanner.canDecode(resource, target: native, pixels: pixels),
+                  let nativeImage = decodedRaster(for: native),
+                  nativeImage.width == native.width, nativeImage.height == native.height
+            else { return }
+            let alpha = resource.hasSoftMask ? pixels.softMask(for: resource) : nil
+            guard !resource.hasSoftMask || alpha != nil else { return }
+            let results = LosslessImageJPEG.candidates(
+                image: nativeImage, target: native, resource: resource, alpha: alpha,
+                isCancelled: isCancelled ?? { false })
+            for rung in results where rung.passed {
+                traceJPEG(target: native, result: rung,
+                          disposition: "lossless-image-jpeg-pass")
+                appendJPEGCandidate(rungResult: rung, rung: native, rungIndex: 99,
+                    grayscale: resource.pixelColorSpace.componentCount == 1,
+                    jpegOptions: options,
+                    reason: "native 4:4:4 JPEG, bounded RGB error and strict local/ICC gates")
             }
         }
 

@@ -163,9 +163,8 @@ enum PDFColorSpaceDescriptor: Hashable, Codable, Sendable {
         }
     }
 
-    /// Nennt der Farbraum eine Kalibrierung, die im Bitmap nicht angewendet
-    /// wird? Dann tragen die Bytes weiter seine Werte: Flate behält ihn, JPEG
-    /// schriebe sie als DeviceRGB und verschöbe die Farben.
+    /// Bestehende Pfade bleiben verlustfrei. Der explizite, profilbewusste
+    /// LosslessImageJPEG-Kandidat darf ICCBased(3) in Smart/Klein ergänzen.
     var requiresLosslessToKeepCalibration: Bool {
         switch self {
         case .iccBased, .calGray, .calRGB: return true
