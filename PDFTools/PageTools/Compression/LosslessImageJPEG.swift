@@ -46,6 +46,7 @@ enum LosslessImageJPEG {
     static func candidates(image: CGImage, target: PixelSize,
                            resource: PDFImageResource,
                            alpha: (data: Data, width: Int, height: Int)?,
+                           byteLimit: Int? = nil,
                            isCancelled: @escaping @Sendable () -> Bool)
         -> [JPEGSearchRung] {
         guard target.width == resource.width, target.height == resource.height else { return [] }
@@ -69,6 +70,10 @@ enum LosslessImageJPEG {
         if let profile = ImageResampler.sourceProfile(of: image) {
             ImageResampler.tagSourceProfile(composited, profile)
         }
+        let limit = min(byteLimit ?? resource.encodedByteCount,
+                        Int(Double(resource.encodedByteCount) * (1 - minimumSaving)))
+        guard trialLikelyToWin(composited, byteLimit: limit,
+                              isCancelled: isCancelled) else { return [] }
         guard let sample = QualityGates.sample(composited, maxEdge: 1024),
               let prepared = JPEGEncoder.preparePixels(composited) else { return [] }
         let evaluator = QualityGates.Evaluator(reference: sample)
@@ -77,7 +82,7 @@ enum LosslessImageJPEG {
         for quality in qualities {
             if isCancelled() { break }
             guard let data = JPEGEncoder.encode444(prepared, quality: quality),
-                  data.count <= Int(Double(resource.encodedByteCount) * (1 - minimumSaving)),
+                  data.count < limit,
                   let decoded = ImageResampler.decodeJPEG(data, keepSourceValues: true),
                   decoded.width == sized.width, decoded.height == sized.height
             else { continue }
@@ -100,6 +105,46 @@ enum LosslessImageJPEG {
                 passed: true, runtimeMs: (Date.timeIntervalSinceReferenceDate - started) * 1000)]
         }
         return []
+    }
+
+    /// Bounded native-resolution probes, never a quality admission gate. Three
+    /// 128px tiles cost at most 49k pixels instead of three full JPEG encodes.
+    /// A sampled rejection can forgo savings; it cannot admit damaged pixels:
+    /// every surviving full-image candidate still passes ALL original gates.
+    /// Keep a 10% margin against the smallest existing lossless contender, not
+    /// just the often much larger source stream. No document-name heuristics.
+    static func trialLikelyToWin(_ image: CGImage, byteLimit: Int,
+                                 isCancelled: () -> Bool = { false }) -> Bool {
+        guard byteLimit > 0 else { return false }
+        let edge = min(128, min(image.width, image.height))
+        guard edge >= 16 else { return false }
+        let coordinates = [(0, 0), ((image.width - edge) / 2, (image.height - edge) / 2),
+                           (image.width - edge, image.height - edge)]
+        let tiles = coordinates.compactMap { x, y -> JPEGEncoder.PreparedPixels? in
+            guard let crop = image.cropping(to: CGRect(x: x, y: y,
+                width: edge, height: edge)) else { return nil }
+            return JPEGEncoder.preparePixels(crop)
+        }
+        guard tiles.count == coordinates.count else { return false }
+        for quality in qualities {
+            var bytes = 0
+            var passes = true
+            for tile in tiles {
+                if isCancelled() { return false }
+                guard let data = JPEGEncoder.encode444(tile, quality: quality),
+                      let decoded = ImageResampler.decodeJPEG(data, keepSourceValues: true),
+                      nativePixelGate(tile, candidate: decoded) else {
+                    passes = false; break
+                }
+                bytes += data.count
+            }
+            if passes {
+                let estimate = Double(bytes) / Double(tiles.count * edge * edge)
+                    * Double(image.width) * Double(image.height)
+                if estimate < Double(byteLimit) * 0.90 { return true }
+            }
+        }
+        return false
     }
 
     /// Luma SSIM alone can miss colored one-pixel lines. Bound EVERY native

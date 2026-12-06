@@ -87,4 +87,19 @@ import Testing
             alpha: nil, isCancelled: { false }).isEmpty)
     }
 
+    @Test func nativeTilePrecheckRequiresPlausibleSavings() throws {
+        let image = try #require(QualityGatesTests.photoImage(width: 1024, height: 768))
+        #expect(!LosslessImageJPEG.trialLikelyToWin(image, byteLimit: 1))
+        #expect(!LosslessImageJPEG.trialLikelyToWin(image, byteLimit: 1_000_000,
+                                                  isCancelled: { true }))
+        let gray = try #require(CGContext(data: nil, width: 1024, height: 768,
+            bitsPerComponent: 8, bytesPerRow: 1024,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        gray.setFillColor(gray: 0.5, alpha: 1)
+        gray.fill(CGRect(x: 0, y: 0, width: 1024, height: 768))
+        #expect(LosslessImageJPEG.trialLikelyToWin(try #require(gray.makeImage()),
+                                                 byteLimit: 1_000_000))
+    }
+
 }

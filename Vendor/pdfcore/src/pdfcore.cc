@@ -3959,6 +3959,16 @@ namespace {
 class StructureWriterScope;
 thread_local StructureWriterScope* structureWriter = nullptr;
 
+// Count is an xref-table statistic, not a walk/serialization of the tag graph.
+// Packing paid off on tagged reports, but not on small image/product lists.
+constexpr bool structurePackingWorthwhile(size_t objectCount, bool tagged) {
+    return tagged ? objectCount >= 50000 : objectCount >= 100000;
+}
+static_assert(!structurePackingWorthwhile(49999, true));
+static_assert(structurePackingWorthwhile(50000, true));
+static_assert(!structurePackingWorthwhile(99999, false));
+static_assert(structurePackingWorthwhile(100000, false));
+
 class StructureWriterScope {
     StructureWriterScope* previous_;
     libdeflate_compressor* encoder_ = nullptr;
@@ -4050,7 +4060,9 @@ int pdfcore_save_with_options(pdfcore_document_t *doc, const char *path,
         std::string tmp = std::string(path) + ".pdfcore-tmp";
         {
             StructureWriterScope structureScope(object_streams_generate && !linearize
-                && !doc->qpdf.isEncrypted() && !Pl_Flate::zopfli_enabled());
+                && !doc->qpdf.isEncrypted() && !Pl_Flate::zopfli_enabled()
+                && structurePackingWorthwhile(doc->qpdf.getObjectCount(),
+                    doc->qpdf.getRoot().getKey("/StructTreeRoot").isDictionary()));
             QPDFWriter writer(doc->qpdf);
             writer.setOutputFilename(tmp.c_str());
             if (linearize) { writer.setLinearization(true); }

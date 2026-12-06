@@ -82,6 +82,18 @@ enum PDFdownsizeMain {
     static func main() {
         ProbeMode.runIfRequested()
         BenchmarkMode.runIfRequested()
+        #if DEBUG
+        // Hosted unit tests need an AppKit run loop for XCTest injection, not
+        // SwiftUI scenes, update checks, a Dock icon, or a visible window.
+        if NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            app.run()
+            return
+        }
+        #endif
         PDFToolsApp.main()
     }
 }

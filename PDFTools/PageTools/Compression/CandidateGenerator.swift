@@ -2202,6 +2202,7 @@ enum CandidateGenerator {
             guard !resource.hasSoftMask || alpha != nil else { return }
             let results = LosslessImageJPEG.candidates(
                 image: nativeImage, target: native, resource: resource, alpha: alpha,
+                byteLimit: transforms.map { $0.candidate.metrics.encodedBytes }.min(),
                 isCancelled: isCancelled ?? { false })
             for rung in results where rung.passed {
                 traceJPEG(target: native, result: rung,
