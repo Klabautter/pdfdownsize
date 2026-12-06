@@ -64,6 +64,9 @@ struct MRCCandidateDescriptor: Hashable, Codable, Sendable {
     /// DeviceRGB 0…1), in Zeichnungsreihenfolge vor der schwarzen Maske.
     /// nil = keine Farbmasken (wie vor Stufe 2).
     var colorMaskFills: [Double]? = nil
+    /// Already-layered scan: replace only the color image, not its draw or mask.
+    /// nil preserves existing MRC bundle serialization and execution.
+    var flattenedForeground: FlattenForegroundDescriptor? = nil
 
     var photoRegionCount: Int { photoRects.count / 4 }
     var colorMaskCount: Int { (colorMaskFills?.count ?? 0) / 3 }

@@ -52,6 +52,22 @@ struct MRCPageQuality {
             && inkDelta <= MRCPageQA.maximumInkDelta
             && (peakDeltaE76 ?? 0) <= MRCPageQA.maximumPeakDeltaE76
     }
+
+    /// Smart competes against a rendered, already-gated Smart image, NOT its
+    /// image-space score. Anything passing legacy strict QA always passes; below
+    /// 0.97/0.95 it must match the Smart competitor while holding hard safety
+    /// floors (0.90/0.85), inkDelta, and peakDeltaE76. Missing reference => legacy QA.
+    func meetsScanLimits(relativeTo reference: MRCPageQuality?) -> Bool {
+        if meetsScanLimits { return true }
+        guard let reference else { return false }
+        let ssimFloor = max(0.90, min(MRCPageQA.minimumGlobalSSIM, reference.globalSSIM - 0.005))
+        let p05Floor = max(0.85, min(MRCPageQA.minimumP05TileSSIM, reference.p05TileSSIM - 0.010))
+        return globalSSIM >= ssimFloor
+            && p05TileSSIM >= p05Floor
+            && inkDelta <= MRCPageQA.maximumInkDelta
+            && (peakDeltaE76 ?? 0) <= MRCPageQA.maximumPeakDeltaE76
+    }
+
 }
 
 enum MRCPageQA {
@@ -90,6 +106,13 @@ enum MRCPageQA {
                 return nil
             }
 
+            return measure(sourcePage: sourcePage, outputPage: outputPage)
+        }
+    }
+
+    static func measure(sourcePage: PDFPage, outputPage: PDFPage,
+                        measurementEdge: Int = QualityMetrics.sampleEdge) -> MRCPageQuality? {
+        autoreleasepool {
             // Anzeige-Größen über die Seitenrotation (PDFKit wendet /Rotate
             // beim Rendern bereits an – derselbe Weg wie im RenderDifferential).
             let sourceRaw = sourcePage.bounds(for: .mediaBox).size
@@ -119,8 +142,9 @@ enum MRCPageQA {
 
             guard let sourceImage = render(sourcePage, size: size),
                   let outputImage = render(outputPage, size: size),
-                  let measurement = QualityGates.measure(reference: sourceImage,
-                                                         candidate: outputImage)
+                  let ref = QualityGates.sample(sourceImage, maxEdge: measurementEdge),
+                  let out = QualityGates.sample(outputImage, maxEdge: measurementEdge),
+                  let measurement = QualityGates.measure(reference: ref, candidate: out)
             else { return nil }
 
             guard let lumaSource = lumaBuffer(sourceImage),
@@ -215,6 +239,13 @@ struct PreparedMRCCandidate {
     let bundle: Data
 }
 
+/// The actual optimizer-selected, already-gated Smart competitor. A missing
+/// payload is never approximated with an image-space score: use strict QA.
+struct MRCPageCompetitor: Sendable {
+    let action: ImageCompressionAction
+    let payload: Data
+}
+
 /// MRC-Kandidaten für EINE dominante Rasterressource.
 struct MRCProvision {
     let resourceID: String
@@ -305,6 +336,7 @@ enum MRCPageRewriter {
                           options: CompressionOptions,
                           pageAnalyses: [PageAnalysis],
                           onlyPages: Set<Int>? = nil,
+                          competitors: [Int: MRCPageCompetitor] = [:],
                           isCancelled: (@Sendable () -> Bool)? = nil,
                           workProgress: WorkProgressLedger? = nil) throws -> [MRCProvision] {
         guard options.featureFlags.mrc, options.featureFlags.candidateEngine else {
@@ -423,6 +455,7 @@ enum MRCPageRewriter {
                                            inputURL: inputURL,
                                            pixels: pixels, rungs: rungs,
                                            options: options, preset: preset,
+                                           competitor: competitors[job.pageIndex],
                                            isCancelled: isCancelled)
                     }
                     lock.lock()
@@ -515,6 +548,7 @@ enum MRCPageRewriter {
                                        rungs: [MRCEncoder.Rung],
                                        options: CompressionOptions,
                                        preset: QualityGatePreset,
+                                       competitor: MRCPageCompetitor?,
                                        isCancelled: (@Sendable () -> Bool)?) throws -> MRCProvision? {
         guard let raster = pixels.decodedImage(for: resource) else { return nil }
         guard let segmentation = MRCSegmenter.segment(raster) else { return nil }
@@ -542,6 +576,10 @@ enum MRCPageRewriter {
         let resourceName = trimmedName   // unveränderlich für die parallelen Stufen (G6)
         guard !resourceName.isEmpty else { return nil }
 
+        let referenceQuality: MRCPageQuality? = preset == .smart
+            ? competitor.flatMap { renderCompetitor(inputURL: inputURL, pageIndex: pageIndex,
+                                                      resource: resource, competitor: $0) } : nil
+
         // Einzelstufe auswerten: Layer kodieren, Never-Grow, Scratch-Seiten-QA.
         let evaluateRung: @Sendable (MRCEncoder.Rung) -> PreparedMRCCandidate? = { rung in
             if let isCancelled, isCancelled() { return nil }
@@ -566,7 +604,7 @@ enum MRCPageRewriter {
                                    resourceName: resourceName,
                                    descriptor: descriptor, bundle: bundle)
             }
-            guard let quality, quality.meetsScanLimits else { return nil }
+            guard let quality, quality.meetsScanLimits(relativeTo: referenceQuality) else { return nil }
             let runtimeMs = stageMs(since: rungStart)
 
             return PreparedMRCCandidate(
@@ -603,6 +641,34 @@ enum MRCPageRewriter {
         return candidates.isEmpty
             ? nil : MRCProvision(resourceID: resourceID, pageIndex: pageIndex,
                                  candidates: candidates)
+    }
+
+    /// Replaces the same image object: the original CTM, clipping, page boxes,
+    /// OCR and annotations remain in place, exactly as with the final JPEG.
+    static func renderCompetitor(inputURL: URL, pageIndex: Int,
+                                 resource: PDFImageResource,
+                                 competitor: MRCPageCompetitor) -> MRCPageQuality? {
+        let output = SessionScratch.makeURL(prefix: "mrc-reference-")
+        defer { try? FileManager.default.removeItem(at: output) }
+        do {
+            let scratch = try PDFCoreDocument(path: inputURL.path)
+            guard competitor.action.objectID == resource.objectID else { return nil }
+            switch competitor.action {
+            case .jpeg(let id, let target, _, let gray, _, _, _):
+                try scratch.replaceImage(objectID: id, jpegData: competitor.payload,
+                                         newWidth: target.width, newHeight: target.height,
+                                         grayscale: gray, decodeApplied: resource.hasDecodeArray)
+            case .losslessResize(let id, let target, let gray, _, _, let predictor):
+                try scratch.replaceImageLossless(objectID: id, flateData: competitor.payload,
+                    width: target.width, height: target.height,
+                    components: gray ? 1 : (resource.pixelColorSpace.componentCount ?? 3),
+                    predictor: predictor, decodeApplied: resource.hasDecodeArray)
+            default: return nil
+            }
+            try scratch.saveSinglePage(pageIndex: pageIndex, to: output)
+        } catch { return nil }
+        return MRCPageQA.measure(sourceURL: inputURL, outputURL: output,
+                                 pageIndex: pageIndex, outputPageIndex: 0)
     }
 
     /// Seiten-QA anhand einer temporär rekonstruierten 1-Seiten-PDF (vermeidet
@@ -791,6 +857,18 @@ enum MRCPageRewriter {
                             pageIndex: Int,
                             descriptor: MRCCandidateDescriptor,
                             bundle: Data) throws {
+        if let solid = descriptor.flattenedForeground {
+            guard solid.pageIndex == pageIndex, solid.components == 1 || solid.components == 3,
+                  let expected = LayeredForegroundFlattener.encodeSolidPayload(
+                    components: solid.components, red: solid.red, green: solid.green, blue: solid.blue),
+                  expected == bundle else { throw PDFCoreError.checkFailed }
+            try document.replaceImageLossless(
+                objectID: PDFObjectID(objectNumber: descriptor.imageObjectNumber,
+                                      generation: descriptor.imageObjectGeneration),
+                flateData: bundle, width: 1, height: 1, components: solid.components,
+                predictor: false, decodeApplied: solid.decodeApplied)
+            return
+        }
         let layers = try Self.layers(from: descriptor, bundle: bundle)
         try document.replacePageImageDrawWithLayers(
             pageIndex: pageIndex,
@@ -854,6 +932,10 @@ enum MRCPageRewriter {
     static func regenerateBundle(descriptor: MRCCandidateDescriptor,
                                  resource: PDFImageResource,
                                  pixels: ImagePixelSource) -> Data? {
+        if let solid = descriptor.flattenedForeground {
+            return LayeredForegroundFlattener.encodeSolidPayload(
+                components: solid.components, red: solid.red, green: solid.green, blue: solid.blue)
+        }
         guard let raster = pixels.decodedImage(for: resource),
               let segmentation = MRCSegmenter.segment(raster) else { return nil }
         let maskData: Data

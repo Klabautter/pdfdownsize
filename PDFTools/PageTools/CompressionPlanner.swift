@@ -183,7 +183,7 @@ enum CompressionPlanner {
                      overrides: DecisionOverrides = DecisionOverrides(),
                      store: CandidateStore? = nil,
                      mrc: [MRCProvision] = [],
-                     mrcOnDemand: ((Set<Int>) throws -> [MRCProvision])? = nil,
+                     mrcOnDemand: ((Set<Int>, [Int: MRCPageCompetitor]) throws -> [MRCProvision])? = nil,
                      fonts: [FontOptimizer.Provision] = [],
                      pageAnalyses: [PageAnalysis] = [],
                      workProgress: WorkProgressLedger? = nil,
@@ -228,7 +228,7 @@ enum CompressionPlanner {
                                           overrides: DecisionOverrides,
                                           store externalStore: CandidateStore? = nil,
                                           mrc: [MRCProvision] = [],
-                                          mrcOnDemand: ((Set<Int>) throws -> [MRCProvision])? = nil,
+                                          mrcOnDemand: ((Set<Int>, [Int: MRCPageCompetitor]) throws -> [MRCProvision])? = nil,
                                           fonts: [FontOptimizer.Provision] = [],
                                           pageAnalyses: [PageAnalysis] = [],
                                           workProgress: WorkProgressLedger? = nil,
@@ -356,6 +356,7 @@ enum CompressionPlanner {
                 indexByResource[entry.generated.set.resourceID] = index
             }
             var needed = Set<Int>()
+            var competitors: [Int: MRCPageCompetitor] = [:]
             for page in MRCPageRewriter.eligiblePages(resources: resources,
                                                       pageAnalyses: pageAnalyses) {
                 let resourceID = CandidateSet.resourceID(for: page.resource.objectID)
@@ -376,10 +377,22 @@ enum CompressionPlanner {
                     best = min(best, Self.repackBarrier(resource: page.resource,
                                                         pixels: pixels))
                 }
-                if best > threshold { needed.insert(page.pageIndex) }
+                if best > threshold {
+                    needed.insert(page.pageIndex)
+                    let generated = entries[index].generated
+                    let selected = RateDistortionOptimizer.select(
+                        from: generated.set,
+                        contentClass: generated.classification?.contentClass ?? .unknown,
+                        preset: QualityGatePreset(ssimThreshold: effectiveOptions.image.ssimThreshold))
+                    if let action = generated.actionsByCandidate[selected.candidate.id],
+                       let payload = generated.payloadByCandidate[selected.candidate.id],
+                       let data = store.data(for: payload) {
+                        competitors[page.pageIndex] = MRCPageCompetitor(action: action, payload: data)
+                    }
+                }
             }
             if !needed.isEmpty {
-                for provision in try mrcOnDemand(needed) {
+                for provision in try mrcOnDemand(needed, competitors) {
                     guard let index = indexByResource[provision.resourceID] else { continue }
                     entries[index].generated = CandidateGenerator.merging(
                         mrc: provision.candidates,
@@ -701,7 +714,23 @@ enum CompressionPlanner {
         // Gruppenmitglieder. Ohne es fiel für sie die MRC-Regel (H1) anders
         // aus als für die acht geprüften Seiten derselben Gruppe.
         var groupDocumentScan: [Int: Bool] = [:]
-        let groups = Dictionary(grouping: resources.indices) { index -> String in
+        // Exclude resources that already carry a verified flattened-FG candidate from
+        // C3 group sampling: CandidateGenerator skips full-res JPEG search for them
+        // anyway, and including their ~14 B savings in the 8-page sample would inflate
+        // the projected group gain and disable C3 keepOnly on remaining non-flattened
+        // group members (e.g. color illustration plates in mixed books).
+        let groupableIndices = resources.indices.filter { index in
+            let r = resources[index]
+            let rid = CandidateSet.resourceID(for: r.objectID)
+            guard let mrc = mrcByResource[rid], !mrc.isEmpty else { return true }
+            let hasVerifiedFlattened = mrc.contains { entry in
+                guard case .mrc(let desc) = entry.candidate.kind,
+                      desc.flattenedForeground != nil else { return false }
+                return r.encodedByteCount < 0 || entry.candidate.metrics.encodedBytes < r.encodedByteCount
+            }
+            return !hasVerifiedFlattened
+        }
+        let groups = Dictionary(grouping: groupableIndices) { index -> String in
             let r = resources[index]
             return "\(r.width)x\(r.height)/\(r.bitsPerComponent)/\(r.filters)/\(r.colorSpace)"
         }
@@ -795,6 +824,9 @@ enum CompressionPlanner {
             let scanPicks = picks.filter { precomputed[$0]?.documentScan == true }.count
             let scan = scanPicks * 2 > picks.count
             for member in members where precomputed[member] == nil {
+                // Never discard an already-verified MRC/flattened-FG candidate via C3 group sampling.
+                let resourceID = CandidateSet.resourceID(for: resources[member].objectID)
+                if let mrc = mrcByResource[resourceID], !mrc.isEmpty { continue }
                 keepOnly[member] = .sampledNoGain(sampled: picks.count, groupSize: members.count)
                 groupDocumentScan[member] = scan
             }
