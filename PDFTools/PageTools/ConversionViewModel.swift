@@ -149,7 +149,7 @@ final class ConversionViewModel: ObservableObject {
             resultFolder = nil
             savedPDF = nil
         } else if !urls.isEmpty {
-            errorMessage = String(localized: "Unterstützt werden PDF- und Bilddateien.")
+            errorMessage = DocumentProbe.unsupportedFilesMessage(for: urls)
         }
     }
 

@@ -154,6 +154,16 @@ struct Compressor {
     /// bewusst die Untergrenze).
     private static let maximumTargetIterations = 2
 
+    /// Zielgrößen-Wiederholung (2026-12-05): Nur Operationen mit Zielgröße
+    /// halten die Kandidatenerzeugung fest (Erstlauf, QA-Re-Plans frisch
+    /// erzeugt); wiederverwendet wird allein in der validierten
+    /// Nachjustierung. Ohne Zielgröße: kein Memo, keine Zurückhaltung.
+    static func generationMemoMode(options: CompressionOptions,
+                                   reuse: Bool) -> CandidateGenerationMemo.Mode? {
+        guard case .targetBytes = options.goal else { return nil }
+        return reuse ? .reuse : .record
+    }
+
     /// Masterplan Schritt 6 – primäre API: EIN Optionsobjekt.
     ///
     /// Phase V2-1: `stageTimer` (§7.3) und `isolation` (§7.7) sind optionale
@@ -376,7 +386,8 @@ struct Compressor {
             progress: { progress?(0.05 + $0 * 0.75, "Optimiere Bilder …") },
             stageTimer: stageTimer,
             isolation: activeIsolation,
-            store: candidateStore)
+            store: candidateStore,
+            generationReuse: Self.generationMemoMode(options: options, reuse: false))
 
         // Phase V2-1 §7.7 – Stufe 10 (Pipeline-Output).
         if let activeIsolation {
@@ -526,7 +537,8 @@ struct Compressor {
         func runReplan(_ runOverrides: DecisionOverrides,
                        label: String,
                        startProgress: Double,
-                       phaseText: String) throws {
+                       phaseText: String,
+                       reuseGeneration: Bool = false) throws {
             let images = workDir.appendingPathComponent("images-\(label).pdf")
             var replanIsolation: CompressionIsolation?
             if let activeIsolation {
@@ -548,7 +560,9 @@ struct Compressor {
                 stageTimer: stageTimer,
                 isolation: replanIsolation,
                 overrides: runOverrides,
-                store: candidateStore)
+                store: candidateStore,
+                generationReuse: Self.generationMemoMode(options: options,
+                                                         reuse: reuseGeneration))
             if let replanIsolation {
                 try? replanIsolation.record(stage: "10_images", file: images,
                                             qpdfPath: Self.findQPDF())
@@ -697,10 +711,13 @@ struct Compressor {
                 minimumSafeBytes = reopt.minimumSafeBytes
                 targetIterations += 1
                 progress?(0.5, "Zielgröße: Nachjustierung \(targetIterations) …")
+                // Erzeugung nur wiederverwenden, wenn der Lauf, über dessen
+                // Sets `reoptimization` entschied, die Validierung bestand.
                 try runReplan(reopt.overrides, label: "target-\(targetIterations)",
                               startProgress: 0.15,
                               phaseText: "Optimiere Bilder (Zieljustierung "
-                                  + "\(targetIterations)) …")
+                                  + "\(targetIterations)) …",
+                              reuseGeneration: report.isValid)
             }
         }
 

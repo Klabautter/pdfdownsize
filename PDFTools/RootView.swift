@@ -575,13 +575,27 @@ struct RootView: View {
         guard !urls.isEmpty else { return }
         let pdfs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
         let images = urls.filter { ImageImporter.isSupported($0) }
+        // Nichts davon lässt sich öffnen: sagen, warum – vorher verwarfen
+        // Komprimieren und Organisieren solche Dateien aus „Öffnen mit“,
+        // Dock und `--open` ohne jede Rückmeldung.
+        if pdfs.isEmpty, images.isEmpty {
+            let message = DocumentProbe.unsupportedFilesMessage(for: urls)
+            switch selectedTool {
+            case .compress: compressionVM.errorMessage = message
+            case .organize: organizeVM.errorMessage = message
+            case .convert: conversionVM.errorMessage = message
+            case .ocr: ocrVM.errorMessage = message
+            }
+            return
+        }
         switch selectedTool {
         case .compress:
             // Nur Bilder: Die PDF daraus entsteht in Konvertieren.
             if pdfs.isEmpty, !images.isEmpty { routeImages(images); return }
             guard !pdfs.isEmpty else { return }
+            // Ganze Auswahl übergeben: `selectMany` nennt Übersprungenes.
             discardGuard.runAfterProbe(pdfs, ifUnsaved: compressionVM.hasUnsavedResult) {
-                compressionVM.selectMany(pdfs)
+                compressionVM.selectMany(urls)
             }
         case .organize:
             organizeVM.importDocuments(urls)

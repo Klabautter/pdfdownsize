@@ -1247,19 +1247,30 @@ final class CompressionViewModel: ObservableObject {
         return panel.runModal() == .OK ? panel.urls : []
     }
 
-    /// Drop/Panel-Eingang für 1…n URLs. Leere und Nicht-PDFs werden
-    /// still übergangen; bleibt genau ein PDF, gilt der Einzelpfad.
+    /// Drop/Panel/„Öffnen mit“-Eingang für 1…n URLs. Nimmt die PDFs (an
+    /// der Endung erkannt, duplikatbereinigt); bleibt genau eine, gilt der
+    /// Einzelpfad. Was keine PDF ist, wird nicht still verworfen: Ohne
+    /// PDF erklärt `errorMessage` warum, bei gemischter Auswahl nennt sie
+    /// nach dem Übernehmen die übersprungenen Dateien.
     func selectMany(_ urls: [URL]) {
         guard !isWorking else { return }
+        let isPDF: (URL) -> Bool = { $0.pathExtension.lowercased() == "pdf" }
         let pdfs = urls
-            .filter { $0.pathExtension.lowercased() == "pdf" }
+            .filter(isPDF)
             .reduce(into: [URL]()) { acc, url in
                 if !acc.contains(url) { acc.append(url) }
             }
             .sorted(by: { $0.path < $1.path })
         guard !pdfs.isEmpty else {
-            errorMessage = String(localized: "Bitte nur PDF-Dateien ablegen.")
+            errorMessage = DocumentProbe.unsupportedFilesMessage(for: urls)
             return
+        }
+        defer {
+            // Erst nach dem Übernehmen: `select` und der Stapelaufbau leeren
+            // `errorMessage`. Der Hinweis steht dann unter dem Hauptknopf.
+            if let skipped = DocumentProbe.skippedFilesMessage(for: urls.filter { !isPDF($0) }) {
+                errorMessage = skipped
+            }
         }
         workTask?.cancel()
         workTask = nil

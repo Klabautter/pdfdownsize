@@ -175,7 +175,8 @@ enum CompressionPlanner {
                      mrcOnDemand: ((Set<Int>) throws -> [MRCProvision])? = nil,
                      fonts: [FontOptimizer.Provision] = [],
                      pageAnalyses: [PageAnalysis] = [],
-                     workProgress: WorkProgressLedger? = nil) throws -> Result {
+                     workProgress: WorkProgressLedger? = nil,
+                     generationReuse: CandidateGenerationMemo.Request? = nil) throws -> Result {
         // V2-11 (§4.18/§25) – Es gibt nur den Candidate-Pfad: Der frühere
         // Legacy-Entscheidungscode (decide + planJPEG-Leiter) ist nach der
         // Zertifizierung entfernt (§25: „alte V1-Branches entfernen“).
@@ -191,7 +192,8 @@ enum CompressionPlanner {
                                      mrcOnDemand: mrcOnDemand,
                                      fonts: fonts,
                                      pageAnalyses: pageAnalyses,
-                                     workProgress: workProgress)
+                                     workProgress: workProgress,
+                                     generationReuse: generationReuse)
     }
 
     // MARK: - Candidate-Pfad (§9, §5.8 Phase A) – seit V2-11 DER Pfad
@@ -218,7 +220,8 @@ enum CompressionPlanner {
                                           mrcOnDemand: ((Set<Int>) throws -> [MRCProvision])? = nil,
                                           fonts: [FontOptimizer.Provision] = [],
                                           pageAnalyses: [PageAnalysis] = [],
-                                          workProgress: WorkProgressLedger? = nil) throws -> Result {
+                                          workProgress: WorkProgressLedger? = nil,
+                                          generationReuse: CandidateGenerationMemo.Request? = nil) throws -> Result {
         // V2-5 (§11.6-Rung) – Pass-Abschaltungen des Rollbacks gelten für
         // Planung UND Plan (der Executor liest die Politiken aus dem Plan).
         var effectiveOptions = options
@@ -275,7 +278,44 @@ enum CompressionPlanner {
             if case .targetBytes = effectiveOptions.goal { return true }
             return preset == .small
         }()
-        var entries = try StageTimer.run(stageTimer, .candidateGenerationMs) {
+        // Zielgrößen-Wiederholung (2026-12-05): Die Nachjustierung (§12.6)
+        // plant dieselbe Quelle erneut; die Kandidatenerzeugung (Kodierläufe,
+        // Qualitätsmessung, MRC-Provision) kostete den Großteil des Laufs.
+        // Wiederverwendet wird NUR auf ausdrückliche Anforderung des
+        // Aufrufers (`generationReuse`, heute allein die validierte Ziel-
+        // größen-Wiederholung im Compressor) – nie, weil sich Aufrufe nur
+        // einen Store teilen, nie im QA-Rollback, nie ohne Zielgröße.
+        // Der Schlüssel trägt Quell-Identität (stat vor dem Öffnen), rohe
+        // UND effektive Optionen, Inventar und Seitenanalysen; mit fest
+        // übergebenen MRC-Bündeln (`mrc`) gibt es keinen Memo. Jede frische
+        // Erzeugung verwirft den alten Stand, bevor sie Payloads im Store
+        // überschreibt; ein Treffer prüft zusätzlich, dass die Payloads im
+        // Store noch genau die gemerkten sind.
+        let generationKey: CandidateGenerationMemo.Key? = generationReuse.flatMap { request in
+            guard mrc.isEmpty else { return nil }
+            return CandidateGenerationMemo.Key(
+                documentID: documentID,
+                documentBytes: documentBytes,
+                source: request.source,
+                options: options,
+                effectiveOptions: effectiveOptions,
+                resources: resources,
+                pageAnalyses: pageAnalyses,
+                mrcOnDemand: mrcOnDemand != nil)
+        }
+        var memoEntries: CandidateGenerationMemo.Entries?
+        if let generationKey, generationReuse?.mode == .reuse {
+            memoEntries = store.generationMemo.entries(for: generationKey, in: store)
+        }
+        if memoEntries != nil {
+            if let isCancelled, isCancelled() { throw CancellationError() }
+            workProgress?.complete(resources.reduce(0) {
+                $0 + WorkProgressLedger.weight(pixels: $1.pixelCount)
+            })
+        } else {
+            store.generationMemo.removeAll()
+        }
+        var entries = try memoEntries ?? StageTimer.run(stageTimer, .candidateGenerationMs) {
             try Self.generateCandidateEntries(
                 resources: resources,
                 options: effectiveOptions,
@@ -298,7 +338,7 @@ enum CompressionPlanner {
         // die JPEG-Suche wird nicht wiederholt. Vorher lief die Provision
         // fuer jede Scan-Seite vor der Planung (10 s je einseitigem Scan,
         // fast immer vergebens).
-        if let mrcOnDemand, effectiveOptions.featureFlags.mrc {
+        if memoEntries == nil, let mrcOnDemand, effectiveOptions.featureFlags.mrc {
             let threshold = effectiveOptions.mrcProvisionBudget.provisionIfCandidateExceedsBytes
             var indexByResource: [String: Int] = [:]
             for (index, entry) in entries.enumerated() {
@@ -335,6 +375,14 @@ enum CompressionPlanner {
                         into: entries[index].generated, store: store)
                 }
             }
+        }
+        // Nur festhalten, wenn die Quelle während des Laufs unverändert
+        // blieb (gleiche stat-Identität wie vor dem Öffnen).
+        if memoEntries == nil, let generationKey, let generationReuse,
+           CandidateGenerationMemo.SourceIdentity.of(generationReuse.inputURL)
+               == generationReuse.source,
+           let epoch = store.currentEpoch() {
+            store.generationMemo.record(entries, for: generationKey, epoch: epoch)
         }
         for entry in entries {
             candidateSets.append(entry.generated.set)
@@ -1655,5 +1703,110 @@ enum ImageResampler {
             }
         }
         return Data(buffer)
+    }
+}
+
+// MARK: - Zielgrößen-Wiederholung (2026-12-05) – Erzeugungs-Memo je Operation
+
+/// Ergebnis der Kandidatenerzeugung (inkl. MRC-Bündel) EINER compress()-
+/// Operation, damit die validierte Zielgrößen-Wiederholung derselben
+/// unveränderten Quelle nicht erneut kodiert und misst. Gehört dem
+/// `CandidateStore` der Operation (gleiche Lebenszeit, gleiches Aufräumen);
+/// die Payloads, auf die die Sets zeigen, liegen in genau diesem Store.
+/// Gefüllt wird er nur auf Anforderung (`Request`) – Läufe ohne Zielgröße
+/// hinterlassen nichts.
+final class CandidateGenerationMemo: @unchecked Sendable {
+    enum Mode: Sendable, Equatable {
+        /// Frisch erzeugen und für eine spätere Wiederholung festhalten.
+        case record
+        /// Bei passendem Schlüssel wiederverwenden, sonst wie `record`.
+        case reuse
+    }
+
+    /// Identität der Quelldatei (stat). ctime ändert sich bei JEDEM
+    /// Schreiben und lässt sich nicht zurücksetzen; atomares Ersetzen
+    /// ändert die Inode.
+    struct SourceIdentity: Equatable, Sendable {
+        let device: Int64
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        static func of(_ url: URL) -> SourceIdentity? {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            return SourceIdentity(device: Int64(info.st_dev),
+                                  inode: UInt64(info.st_ino),
+                                  size: Int64(info.st_size),
+                                  mtimeSec: info.st_mtimespec.tv_sec,
+                                  mtimeNsec: info.st_mtimespec.tv_nsec,
+                                  ctimeSec: info.st_ctimespec.tv_sec,
+                                  ctimeNsec: info.st_ctimespec.tv_nsec)
+        }
+    }
+
+    /// Anforderung des Aufrufers; `source` wurde VOR dem Öffnen erfasst.
+    struct Request: Sendable {
+        let mode: Mode
+        let inputURL: URL
+        let source: SourceIdentity
+
+        init?(mode: Mode?, inputURL: URL) {
+            guard let mode, let source = SourceIdentity.of(inputURL) else { return nil }
+            self.mode = mode
+            self.inputURL = inputURL
+            self.source = source
+        }
+    }
+
+    struct Key: Equatable {
+        let documentID: String
+        let documentBytes: Int
+        let source: SourceIdentity
+        let options: CompressionOptions
+        let effectiveOptions: CompressionOptions
+        let resources: [PDFImageResource]
+        let pageAnalyses: [PageAnalysis]
+        let mrcOnDemand: Bool
+    }
+    typealias Entries = [(resource: PDFImageResource, generated: CandidateGenerator.Generated)]
+
+    private let lock = NSLock()
+    private var stored: (key: Key, entries: Entries, epoch: UInt64)?
+
+    /// Treffer nur bei gleichem Schlüssel UND seit dem Festhalten unver-
+    /// ändertem Store (Mutations-Epoche, Spill-Dateien vorhanden). Der
+    /// Memo-Lock wird VOR jedem Store-Zugriff freigegeben – `cancel` nimmt
+    /// die Locks in der Gegenreihenfolge, verschachtelt wäre das ein Deadlock.
+    func entries(for key: Key, in store: CandidateStore) -> Entries? {
+        lock.lock()
+        let snapshot = stored
+        lock.unlock()
+        guard let snapshot, snapshot.key == key else { return nil }
+        var expected: [(candidate: CandidateID, resource: PDFObjectID,
+                        payload: CandidatePayload)] = []
+        for entry in snapshot.entries {
+            for (id, payload) in entry.generated.payloadByCandidate {
+                expected.append((id, entry.resource.objectID, payload))
+            }
+        }
+        guard store.isUnchanged(since: snapshot.epoch, payloads: expected) else { return nil }
+        return snapshot.entries
+    }
+
+    /// Hält nur den LETZTEN Stand (ein Eintrag), der Speicher wächst nicht
+    /// mit den Läufen. `epoch` ist die Store-Epoche NACH den Schreibzugriffen
+    /// der Erzeugung (`CandidateStore.currentEpoch()`).
+    func record(_ entries: Entries, for key: Key, epoch: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        stored = (key, entries, epoch)
+    }
+
+    func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        stored = nil
     }
 }

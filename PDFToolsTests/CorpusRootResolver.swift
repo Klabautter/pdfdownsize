@@ -13,19 +13,9 @@ import Foundation
 /// Reihenfolge; der Vorgabepfad steht dort ebenfalls nur einmal.
 enum CorpusRootResolver {
 
-    /// Der Vorgabepfad. FEST, so gewünscht.
-    ///
-    /// Der Masterplan (2.5/Gate 9) verlangt „keine hartcodierten
-    /// Entwicklerpfade". Der Projektinhaber hat hier ausdrücklich anders
-    /// entschieden: Der Korpus liegt neben dem Projekt im selben
-    /// Arbeitsordner, und der Pfad soll ohne Herleitung feststehen – damit
-    /// auf einen Blick klar ist, worauf ein Lauf zugreift. Die Ausnahme
-    /// gilt für DIESEN Pfad an DIESER Stelle, nicht allgemein.
-    /// Seit der Veröffentlichung (2026-10-13) relativ zum Benutzerordner
-    /// geschrieben, damit kein Benutzername im Repo steht; der Ort ist
-    /// derselbe.
+    /// Lokale Testkopie außerhalb des Schreibtischs.
     static let fallbackPath = NSString(
-        string: "~/Desktop/PDF_small/PDF_Tools-Testcorpus").expandingTildeInPath
+        string: "~/Library/Application Support/PDFdownsize-Testing/Corpus").expandingTildeInPath
 
     struct Resolution: Equatable {
         let root: URL
@@ -73,7 +63,7 @@ enum CorpusRootResolver {
             return Resolution(root: url(raw), source: "env:PDFTOOLS_CORPUS_ROOT")
         }
         return Resolution(root: url(fallbackPath),
-                          source: "default:PDF_small/PDF_Tools-Testcorpus")
+                          source: "default:PDFdownsize-Testing/Corpus")
     }
 
     /// Löst auf UND prüft. Ein Lauf gegen eine nicht vorhandene Wurzel

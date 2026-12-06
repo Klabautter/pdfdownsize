@@ -1,0 +1,18 @@
+[package]
+name = "repeat-scan"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only analysis: compressed-byte potential of factoring repeated vector drawing sequences into shared Form XObjects (Paket C)."
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+libdeflater = "1"
+
+[profile.release]
+debug = false
+opt-level = 3

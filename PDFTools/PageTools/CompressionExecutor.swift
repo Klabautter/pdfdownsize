@@ -453,7 +453,9 @@ enum CompressionExecutor {
         // Dedup, Fonts, GC und Minify nach „Abbrechen“ zu Ende.
         func pass<T>(_ name: String, fallback: T, _ body: () throws -> T) throws -> T {
             if let isCancelled, isCancelled() { throw CancellationError() }
-            do { return try body() } catch {
+            do { return try body() } catch is CancellationError {
+                throw CancellationError()
+            } catch {
                 failedPasses.append("\(name): \(error.localizedDescription)")
                 return fallback
             }
@@ -540,6 +542,22 @@ enum CompressionExecutor {
             activeDocument = selective.document
         }
 
+        // Type1 → CFF (Type1C): NACH dem Subsetting, VOR GC/Minify. Rein
+        // verlustfreie Umkodierung des Font-Programms – eexec-verschlüsselte
+        // /FontFile-Ströme sind für Flate praktisch inkompressibel, als CFF
+        // tragen sie dieselben Umrisse/Breiten/Hints/Kodierung in ~25 % der
+        // Bytes. Der C-Kern liest jede Konvertierung zurück und vergleicht
+        // Glyphe für Glyphe exakt; Never-Grow pro Font; Verweigerung = Font
+        // bleibt Type1. Der Validator (Text/Render) prüft wie bei jedem Pass.
+        // fontSubsettingPolicy .off verspricht byteidentische Fontprogramme.
+        if plan.traceVersion >= 2 && plan.fontPolicy != .off && plan.fontSubsettingPolicy == .on {
+            _ = try StageTimer.run(stageTimer, .fontMs) {
+                try pass("type1-cff", fallback: (converted: 0, candidates: 0, savedBytes: 0)) {
+                    try activeDocument.convertType1Fonts()
+                }
+            }
+        }
+
         // V2-8 (§14.6) – Resource GC: NACH dem Font-Pass, mit Politik .auto.
         // Der traceVersion-Check bleibt als Absicherung der
         // Plan-Konsistenz (der Plan trägt die Politik nur im Candidate-
@@ -574,7 +592,11 @@ enum CompressionExecutor {
         if plan.traceVersion >= 2 {
             let stats = try StageTimer.run(stageTimer, .resourceGCMs) {
                 try pass("minify", fallback: (streams: 0, savedBytes: 0)) {
-                    try activeDocument.minifyContentStreams()
+                    // Paket B: Nur der Single-Write ohne Linearisierung
+                    // übernimmt vorab kodierte Inhaltsstreams unverändert.
+                    try activeDocument.minifyContentStreams(
+                        writerTakesEncoded: singleWrite && plan.linearizationPolicy == .none,
+                        isCancelled: isCancelled)
                 }
             }
             minifiedStreams = stats.streams

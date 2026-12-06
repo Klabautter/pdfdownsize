@@ -19,6 +19,10 @@ Vendor/<komponente>/ und werden ins App-Bundle kopiert
   jbig2enc (Vendor/jbig2enc/NOTICE-jbig2enc.md)
 - Sparkle 2 – MIT License (Swift-Paket, https://github.com/sparkle-project/Sparkle;
   die Lizenz liegt dem Framework im App-Bundle bei)
+- fontTools 4.69.1 – MIT License: Quelle der zwei Spezifikations-Datentabellen
+  (CFF Standard Strings, StandardEncoding) im Type1→CFF-Pass von pdfcore.cc;
+  kein Code übernommen (Vendor/pdfcore/NOTICE-fonttools-tables.md,
+  prüfbar mit Scripts/verify-t1cff-tables.py)
 
 Testkorpora sind NICHT Teil dieses Repositories: Die Manifeste unter
 PDF_Corpus_System (neben dem Projekt) nennen Quelle, URL, SHA-256 und Lizenz

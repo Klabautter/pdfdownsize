@@ -260,6 +260,21 @@ enum PDFValidator {
             return report
         }
 
+        // 2026-12-05: Die Render-Stichprobe hängt nur an den beiden Dateien,
+        // nicht an Snapshots oder Strukturprüfung. Sie läuft deshalb in ihrem
+        // eigenen Hilfsprozess GLEICHZEITIG mit der Snapshot-Erfassung, statt
+        // erst danach. Ausgewertet wird sie an derselben Stelle wie bisher –
+        // Befunde und ihre Reihenfolge im Bericht bleiben gleich. Endet die
+        // Prüfung vorher (Abbruch, Zeitlimit, Ausgabe nicht lesbar), wird der
+        // Hilfsprozess beendet und abgewartet (`defer`), nie zurückgelassen.
+        let renderJob: RenderSampleJob? = {
+            guard let pages = policy.renderSamplePages, !pages.isEmpty,
+                  let referenceURL else { return nil }
+            return RenderSampleJob(referenceURL: referenceURL, outputURL: outputURL,
+                                   pages: pages, isCancelled: isCancelled)
+        }()
+        defer { renderJob?.abandon() }
+
         // Masterplan C2: Die Snapshots entstehen VOR der Strukturprüfung –
         // Text-, Annotations- und Geometrievergleiche lesen dann aus ihnen,
         // statt die Referenz noch einmal im Hauptprozess per PDFKit zu öffnen.
@@ -385,12 +400,10 @@ enum PDFValidator {
         if isCancelled?() == true { return report }
 
         if let pages = policy.renderSamplePages, !pages.isEmpty {
-            if let referenceURL {
-                validateRenderSample(outputURL: outputURL, referenceURL: referenceURL,
-                                     pages: pages,
-                                     expectsGrayscale: policy.renderSampleExpectsGrayscale,
-                                     isCancelled: isCancelled,
-                                     report: &report)
+            if let renderJob {
+                applyRenderSample(renderJob.value(), pages: pages,
+                                  expectsGrayscale: policy.renderSampleExpectsGrayscale,
+                                  report: &report)
             } else {
                 report.warnings.append("Render-Stichprobe übersprungen: keine Referenzdatei")
             }
@@ -509,13 +522,55 @@ enum PDFValidator {
     /// CoreGraphics kam an einem mutierten JPX-Bild nicht zurück. Hängt er an
     /// einer Seite länger als `renderSampleTimeout`, wird er beendet und die
     /// Prüfung gilt als nicht bestanden.
-    private static func validateRenderSample(outputURL: URL, referenceURL: URL,
-                                             pages: [Int], expectsGrayscale: Bool,
-                                             isCancelled: (@Sendable () -> Bool)? = nil,
-                                             report: inout Report) {
+    /// Die Render-Stichprobe als Hintergrundarbeit (siehe `validate`): startet
+    /// sofort im eigenen Hilfsprozess, `value()` wartet auf das Ergebnis.
+    /// `abandon()` beendet einen noch laufenden Hilfsprozess (über dieselbe
+    /// Abbruchabfrage wie ein Nutzerabbruch, N27) und wartet, bis er weg ist.
+    private final class RenderSampleJob: @unchecked Sendable {
+        private let done = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var abandoned = false
+        private var result: Result<[RenderSampleMeasurement], FrameworkProbe.Failure>?
+
+        init(referenceURL: URL, outputURL: URL, pages: [Int],
+             isCancelled: (@Sendable () -> Bool)?) {
+            // Eigene serielle Queue (Overcommit-Pool), wie die übrigen
+            // blockierenden Hintergrundjobs (CompressionPlanner, C4).
+            DispatchQueue(label: "pdftools.render-sample", qos: .userInitiated).async {
+                let outcome = FrameworkProbe.renderSample(
+                    referenceURL: referenceURL, outputURL: outputURL, pages: pages,
+                    isCancelled: { [self] in self.isAbandoned || (isCancelled?() ?? false) })
+                self.lock.lock(); self.result = outcome; self.lock.unlock()
+                self.done.signal()
+            }
+        }
+
+        private var isAbandoned: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return abandoned
+        }
+
+        /// Wartet auf das Ergebnis (mehrfach abrufbar).
+        func value() -> Result<[RenderSampleMeasurement], FrameworkProbe.Failure> {
+            done.wait()
+            done.signal()
+            lock.lock(); defer { lock.unlock() }
+            return result ?? .failure(.cancelled)
+        }
+
+        /// Beendet und wartet ab; nach einem fertigen Lauf sofort zurück.
+        func abandon() {
+            lock.lock(); abandoned = true; lock.unlock()
+            done.wait()
+            done.signal()
+        }
+    }
+
+    private static func applyRenderSample(_ outcome: Result<[RenderSampleMeasurement], FrameworkProbe.Failure>,
+                                          pages: [Int], expectsGrayscale: Bool,
+                                          report: inout Report) {
         let measurements: [RenderSampleMeasurement]
-        switch FrameworkProbe.renderSample(referenceURL: referenceURL, outputURL: outputURL,
-                                           pages: pages, isCancelled: isCancelled) {
+        switch outcome {
         case .success(let values):
             measurements = values
         case .failure(.cancelled):

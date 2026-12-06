@@ -289,12 +289,22 @@ struct PDFSemanticSnapshot: Equatable, Codable, Sendable {
     /// (Text aller Seiten – der teuerste Schritt) auf bis zu 6 eigene
     /// PDFDocument-Instanzen verteilt. Eine Instanz ist nicht parallel
     /// benutzbar, getrennte Instanzen schon. nil = seriell im Aufrufer.
-    static let parallelPageThreshold = 100
+    ///
+    /// 2026-12-05: Schwelle 100 → 24, je Worker mindestens 12 Seiten (vorher
+    /// 50). Die Validierung erfasst Referenz und Ausgabe nacheinander; bei
+    /// textlastigen Dokumenten unter 100 Seiten waren das zwei serielle
+    /// Textdurchläufe und fast die ganze Laufzeit (CREC-2024-01-09, 51 Seiten:
+    /// 2 × 2,1 s von 4,1 s gesamt). Gemessen skaliert der Seitenteil mit
+    /// getrennten Instanzen (dieselben 51 Seiten doppelt: 2,6 s mit 2 Workern
+    /// statt 4,1 s seriell). Das Öffnen einer weiteren Instanz kostet bei
+    /// kleinen Dateien Millisekunden; der Dateigrößen-Deckel bleibt.
+    static let parallelPageThreshold = 24
+    static let minimumPagesPerWorker = 12
     /// Dateigrößen-Deckel für parallele PDFDocument-Instanzen (C5): Sechs
     /// gleichzeitige Instanzen einer 423-MB-PDF sprengen den Speicher.
     static func parallelWorkerCount(pageCount: Int, fileBytes: Int64) -> Int {
         guard pageCount >= parallelPageThreshold else { return 1 }
-        let byPages = min(6, max(1, pageCount / 50))
+        let byPages = min(6, max(1, pageCount / minimumPagesPerWorker))
         let bySize: Int
         if fileBytes >= 250 * 1024 * 1024 {
             bySize = 1

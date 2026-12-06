@@ -16,6 +16,11 @@
 #include <shared_mutex>
 #include <zlib.h>      /* Z_DEFAULT_COMPRESSION für den Flate-Level-Schutz (C7) */
 #include <libdeflate.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <sys/sysctl.h>
 
 /* Masterplan D4: Keine C++-Ausnahme verlässt die C-Grenze. Jede exportierte
  * Funktion ist eingehüllt; ein Hygiene-Test zählt Exporte im Header gegen
@@ -107,6 +112,8 @@ size_t pdfcore_decode_limit(QPDFObjectHandle stream)
 #include <cstring>
 #include <csetjmp>
 #include <cctype>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 #include <string>
@@ -9820,8 +9827,24 @@ char const* rgc_category_key(rgc_category c)
 /// erfolgt je Kopie. allScanned=false schützt den ganzen Bucket.
 struct rgc_bucket {
     std::vector<QPDFObjectHandle> maps;
+    // Identität der registrierten Kopien: Jeder Verbraucher registriert
+    // seine Maps erneut (Seite, Annotation, jede Form-Ebene) – dieselbe
+    // Map-Instanz zweimal zu beräumen ist ein No-op, kostete aber je
+    // Registrierung einen getKeys()-Lauf. `maps` hält die Objekte am Leben,
+    // die Zeiger bleiben deshalb eindeutig.
+    std::set<QPDFObject const*> mapIdentities;
     std::set<std::string> usedNames;
     bool allScanned = true;
+};
+
+/// Bucket-Key-Memo für DIREKTE Maps (kanonischer Serial, siehe
+/// rgc_bucket_key). Der Walk mutiert nichts, ein einmal berechneter Key
+/// bleibt bis zur Beräumung gültig. `keepAlive` verhindert, dass ein
+/// freigegebenes Objekt seinen Zeiger an ein anderes vererbt.
+struct rgc_key_memo_entry {
+    QPDFObjectHandle keepAlive;
+    std::string key;
+    bool ok = false;
 };
 
 /// Scan-Zustand EINES Walks: Buckets je Kategorie + Schutz.
@@ -9829,21 +9852,48 @@ struct rgc_walk {
     // [Kategorie][BucketKey] → Bucket
     std::map<std::string, rgc_bucket> buckets[rgc_category_count];
     std::set<std::string> visitedConsumers;
+    std::map<QPDFObject const*, rgc_key_memo_entry> directKeyMemo;
     bool protectProperties = false;   // StructTreeRoot / OCProperties / OC
 };
 
+/// Identität eines Objekts (geteiltes QPDFObject hinter dem Handle).
+QPDFObject const* rgc_identity(QPDFObjectHandle const& h)
+{
+    QPDFObjectHandle copy = h;   // getObj() ist nicht const
+    return copy.getObj().get();
+}
+
 /// Bucket-Key einer Map (indirekt per ObjGen, direkt per kanonischem Serial).
-bool rgc_bucket_key(QPDFObjectHandle const& sub, std::string& out)
+bool rgc_bucket_key(QPDFObjectHandle const& sub, std::string& out,
+                    rgc_walk& w)
 {
     if (sub.isIndirect()) {
         out = "I:" + std::to_string(sub.getObjectID())
             + ":" + std::to_string(sub.getGeneration());
         return true;
     }
+    // Direkte Map: kanonischer Serial, einmal je Objektinstanz. Tief
+    // geschachtelte Formen erben dieselbe direkte Map über viele Ebenen –
+    // ohne Memo serialisierte jeder Besuch sie mehrfach neu.
+    QPDFObject const* id = rgc_identity(sub);
+    if (id) {
+        auto it = w.directKeyMemo.find(id);
+        if (it != w.directKeyMemo.end()) {
+            if (!it->second.ok) { return false; }
+            out = it->second.key;
+            return true;
+        }
+    }
     std::string serial;
-    if (!dedup_canonical(sub, 0, serial, true)) { return false; }
-    out = "S:" + serial;
-    return true;
+    bool ok = dedup_canonical(sub, 0, serial, true);
+    if (ok) { out = "S:" + serial; }
+    if (id) {
+        rgc_key_memo_entry& entry = w.directKeyMemo[id];
+        entry.keepAlive = sub;
+        entry.ok = ok;
+        if (ok) { entry.key = out; }
+    }
+    return ok;
 }
 
 /// Registriert die Sub-Maps EINES Resources-Dict in den Buckets.
@@ -9858,9 +9908,12 @@ bool rgc_register_maps(QPDFObjectHandle const& resources, rgc_walk& w)
         if (sub.isNull()) { continue; }
         if (!sub.isDictionary()) { return false; }
         std::string key;
-        if (!rgc_bucket_key(sub, key)) { return false; }
+        if (!rgc_bucket_key(sub, key, w)) { return false; }
         rgc_bucket& bucket = w.buckets[c][key];
-        bucket.maps.push_back(sub);
+        QPDFObject const* id = rgc_identity(sub);
+        if (!id || bucket.mapIdentities.insert(id).second) {
+            bucket.maps.push_back(sub);
+        }
     }
     return true;
 }
@@ -9873,7 +9926,7 @@ void rgc_protect_maps(QPDFObjectHandle const& resources, rgc_walk& w)
             static_cast<rgc_category>(c)));
         if (!sub.isDictionary()) { continue; }
         std::string key;
-        if (!rgc_bucket_key(sub, key)) { continue; }
+        if (!rgc_bucket_key(sub, key, w)) { continue; }
         auto it = w.buckets[c].find(key);
         if (it != w.buckets[c].end()) { it->second.allScanned = false; }
     }
@@ -10098,7 +10151,7 @@ bool rgc_walk_consumer(std::vector<QPDFObjectHandle> const& contents,
         QPDFObjectHandle sub = resources.getKey(rgc_category_key(
             static_cast<rgc_category>(c)));
         if (!sub.isDictionary()) { continue; }
-        if (!rgc_bucket_key(sub, mapKeys[c])) { keysOk = false; }
+        if (!rgc_bucket_key(sub, mapKeys[c], w)) { keysOk = false; }
     }
 
     // A shared Form can occur under different inherited resource maps.
@@ -10916,15 +10969,407 @@ bool minMinifyOne(std::string const& decoded, std::string& out)
 /// Größen-Cap pro Stream (dekodiert): Darüber lohnt kein Halten im Speicher.
 long const minContentStreamCapBytes = 8 * 1024 * 1024;
 
+namespace {
+
+/// Paket B: libdeflate-Level für vorab kodierte Inhaltsstreams (1..12;
+/// 0 = System-zlib Level 9). Level 10 (near-optimal) trifft in der Messung
+/// (Runs/writer-B2-20261206) nahezu die B3-Größe (-17 % Produktliste) bei
+/// begrenzter P-Core-Parallelisierung unterhalb der seriellen B2-Wandzeit.
+int const kContentFlateLevel = 10;
+
+/// Gesamtbudget je Auftrag für parallele Kodierung (Eingabepuffer + max.
+/// Ausgabepuffer + Verifikations-/Minify-Arbeitsbereich + Encoder-Zustand).
+size_t const kContentFlateParallelBudgetBytes = 64 * 1024 * 1024;
+
+/// Einzelner Stream über dieser dekodierten Grenze läuft direkt seriell,
+/// damit weder Batch-Puffer noch Minify-Token den Speicher aufblähen.
+size_t const kContentFlateSingleStreamParallelCap = 2 * 1024 * 1024;
+
+size_t contentFlateEncoderStateBytes(int level)
+{
+    // Gemessen mit libdeflate 1.25 (libdeflate_alloc_compressor_ex):
+    // Level 1..9: 668 KiB; Level 10..12 (near-optimal): 8.6 MiB.
+    if (level <= 0) { return 512 * 1024; }
+    return level >= 10 ? (9 * 1024 * 1024) : (768 * 1024);
+}
+
+size_t contentFlateMaxOutBound(int level, size_t inBytes)
+{
+    if (level <= 0) {
+        return static_cast<size_t>(compressBound(static_cast<uLong>(inBytes)));
+    }
+    return libdeflate_zlib_compress_bound(nullptr, inBytes);
+}
+
+unsigned contentFlatePCoreCount()
+{
+    static unsigned const cached = []() -> unsigned {
+        int32_t pcores = 0;
+        size_t sz = sizeof(pcores);
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz,
+                         nullptr, 0) == 0 && pcores > 0) {
+            return static_cast<unsigned>(pcores);
+        }
+        unsigned hc = std::thread::hardware_concurrency();
+        return std::min<unsigned>(4u, std::max<unsigned>(1u, hc));
+    }();
+    return cached;
+}
+
+std::atomic<unsigned>& contentFlateActiveSlots()
+{
+    static std::atomic<unsigned> slots{0};
+    return slots;
+}
+
+/// Reserviert bis zu `wanted` Worker-Slots aus dem prozessweiten P-Core-Budget
+/// (berücksichtigt gleichzeitige Aufträge). Mindestens 1 (Caller) bleibt lokal.
+class ContentFlateSlotLease {
+    unsigned reserved_ = 0;
+    unsigned workers_ = 1;
+public:
+    ContentFlateSlotLease() = default;
+    void acquire(unsigned wanted, unsigned limit)
+    {
+        release();
+        if (wanted <= 1 || limit <= 1) { workers_ = 1; return; }
+        unsigned cap = std::min(wanted, limit);
+        auto& active = contentFlateActiveSlots();
+        unsigned cur = active.load(std::memory_order_relaxed);
+        while (true) {
+            unsigned avail = cur < limit ? (limit - cur) : 0;
+            unsigned take = std::min(cap, avail);
+            if (take <= 1) {
+                reserved_ = 0;
+                workers_ = 1;
+                return;
+            }
+            if (active.compare_exchange_weak(cur, cur + take,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed)) {
+                reserved_ = take;
+                workers_ = take;
+                return;
+            }
+        }
+    }
+    void release()
+    {
+        if (reserved_ > 0) {
+            contentFlateActiveSlots().fetch_sub(reserved_,
+                                                std::memory_order_acq_rel);
+            reserved_ = 0;
+        }
+        workers_ = 1;
+    }
+    ~ContentFlateSlotLease() { release(); }
+    unsigned workers() const { return workers_; }
+    ContentFlateSlotLease(ContentFlateSlotLease const&) = delete;
+    ContentFlateSlotLease& operator=(ContentFlateSlotLease const&) = delete;
+};
+
+/// Thread-sicherer Abbruch-Prüfer für parallele Worker.
+struct ContentFlateCancelCheck {
+    int (*fn)(void*) = nullptr;
+    void* ctx = nullptr;
+    std::atomic<bool> tripped{false};
+    std::mutex mu;
+
+    bool isCancelled()
+    {
+        if (tripped.load(std::memory_order_acquire)) { return true; }
+        if (!fn) { return false; }
+        std::lock_guard<std::mutex> g(mu);
+        if (tripped.load(std::memory_order_relaxed)) { return true; }
+        if (fn(ctx) == 0) {
+            tripped.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+};
+
+/// Kodiert `plain` als zlib-Strom (RFC 1950) in einen temporären Puffer und
+/// prüft das vollständige Ergebnis durch Dekodieren mit System-zlib (dem
+/// Dekoder von qpdf). false = nichts übernehmen, alte Bytes bleiben.
+class ContentFlatePacker {
+    int level_;
+    libdeflate_compressor* ld_ = nullptr;
+    std::string check_;
+public:
+    explicit ContentFlatePacker(int level) : level_(level) {
+        if (level_ > 0) {
+            ld_ = libdeflate_alloc_compressor(level_);
+        }
+    }
+    ~ContentFlatePacker() { if (ld_) { libdeflate_free_compressor(ld_); } }
+    ContentFlatePacker(ContentFlatePacker const&) = delete;
+    ContentFlatePacker& operator=(ContentFlatePacker const&) = delete;
+
+    bool pack(std::string const& plain, std::string& packed)
+    {
+        if (plain.empty()) { return false; }
+        std::string tmp;
+        if (level_ <= 0) {
+            uLong bound = compressBound(static_cast<uLong>(plain.size()));
+            tmp.resize(static_cast<size_t>(bound));
+            uLong destLen = bound;
+            if (compress2(reinterpret_cast<Bytef*>(&tmp[0]), &destLen,
+                          reinterpret_cast<Bytef const*>(plain.data()),
+                          static_cast<uLong>(plain.size()), Z_BEST_COMPRESSION)
+                != Z_OK) {
+                return false;
+            }
+            tmp.resize(static_cast<size_t>(destLen));
+        } else {
+            if (!ld_) { return false; }
+            size_t bound = libdeflate_zlib_compress_bound(ld_, plain.size());
+            tmp.resize(bound);
+            size_t written = libdeflate_zlib_compress(ld_, plain.data(),
+                                                      plain.size(),
+                                                      &tmp[0], bound);
+            if (written == 0) { return false; }
+            tmp.resize(written);
+        }
+        // Vollständig zurücklesen: exakt die Ausgangsbytes, kein Rest.
+        check_.resize(plain.size());
+        uLongf checkLen = static_cast<uLongf>(check_.size());
+        if (uncompress(reinterpret_cast<Bytef*>(&check_[0]), &checkLen,
+                       reinterpret_cast<Bytef const*>(tmp.data()),
+                       static_cast<uLong>(tmp.size())) != Z_OK
+            || checkLen != plain.size()
+            || std::memcmp(check_.data(), plain.data(), plain.size()) != 0) {
+            return false;
+        }
+        if (tmp.capacity() > tmp.size() + 4096) {
+            std::string tight(tmp.data(), tmp.size());
+            packed.swap(tight);
+        } else {
+            packed.swap(tmp);
+        }
+        return true;
+    }
+};
+
+struct ContentEncodeJob {
+    QPDFObjectHandle stream; // Nur vom besitzenden Thread anfassen!
+    QPDFObjectHandle filter;
+    QPDFObjectHandle decodeParms;
+    long long before = 0;
+    std::string input;       // unveränderliche dekodierte Bytes für Worker
+    std::string packed;
+    bool changed = false;
+    bool packedOk = false;
+};
+
+/// Begrenzter Worker-Pool für einen `pdfcore_minify_content_streams`-Aufruf.
+/// Hält je Worker genau einen Compressor über mehrere Batches und fährt beim
+/// Verlassen (auch bei Abbruch/Ausnahme) alle Threads sauber herunter.
+class ContentFlatePool {
+    int level_;
+    ContentFlateSlotLease lease_;
+    ContentFlatePacker mainPacker_;
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cvStart_;
+    std::condition_variable cvDone_;
+    bool stop_ = false;
+    size_t batchGen_ = 0;
+    unsigned activeWorkers_ = 0;
+    std::vector<ContentEncodeJob>* jobs_ = nullptr;
+    std::vector<size_t> const* order_ = nullptr;
+    std::atomic<size_t> nextIdx_{0};
+    ContentFlateCancelCheck* cancel_ = nullptr;
+
+    void processSlice(ContentFlatePacker& packer)
+    {
+        auto& jobs = *jobs_;
+        auto const& order = *order_;
+        size_t const n = order.size();
+        while (true) {
+            if (cancel_ && cancel_->isCancelled()) { break; }
+            size_t k = nextIdx_.fetch_add(1, std::memory_order_relaxed);
+            if (k >= n) { break; }
+            auto& job = jobs[order[k]];
+            try {
+                std::string minified;
+                if (!minMinifyOne(job.input, minified)) {
+                    job.changed = false;
+                    std::string().swap(job.input);
+                    continue;
+                }
+                job.changed = true;
+                job.input.swap(minified);
+                if (packer.pack(job.input, job.packed)) {
+                    job.packedOk = true;
+                    std::string().swap(job.input);
+                }
+            } catch (...) {
+                job.packedOk = false;
+            }
+        }
+    }
+
+    void workerLoop()
+    {
+        ContentFlatePacker packer(level_);
+        size_t seenGen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> g(mu_);
+                cvStart_.wait(g, [&] { return stop_ || batchGen_ != seenGen; });
+                if (stop_) { return; }
+                seenGen = batchGen_;
+            }
+            processSlice(packer);
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                if (--activeWorkers_ == 0) {
+                    cvDone_.notify_one();
+                }
+            }
+        }
+    }
+
+public:
+    ContentFlatePool(int level, unsigned wantedWorkers, unsigned pcoreLimit)
+        : level_(level),
+          mainPacker_(level)
+    {
+        lease_.acquire(wantedWorkers, pcoreLimit);
+        unsigned bg = lease_.workers() > 1 ? (lease_.workers() - 1) : 0;
+        workers_.reserve(bg);
+        try {
+            for (unsigned i = 0; i < bg; ++i) {
+                workers_.emplace_back([this] { workerLoop(); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+    }
+
+    ~ContentFlatePool() { shutdown(); }
+
+    void shutdown()
+    {
+        if (workers_.empty()) { return; }
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            stop_ = true;
+        }
+        cvStart_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) { t.join(); }
+        }
+        workers_.clear();
+        lease_.release();
+    }
+
+    unsigned workerCount() const { return static_cast<unsigned>(workers_.size() + 1); }
+
+    bool packSerial(std::string const& plain, std::string& packed)
+    {
+        return mainPacker_.pack(plain, packed);
+    }
+
+    void runBatch(std::vector<ContentEncodeJob>& jobs,
+                  std::vector<size_t> const& order,
+                  ContentFlateCancelCheck* cancel)
+    {
+        jobs_ = &jobs;
+        order_ = &order;
+        cancel_ = cancel;
+        nextIdx_.store(0, std::memory_order_release);
+        if (!workers_.empty()) {
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                activeWorkers_ = static_cast<unsigned>(workers_.size());
+                ++batchGen_;
+            }
+            cvStart_.notify_all();
+        }
+        processSlice(mainPacker_);
+        if (!workers_.empty()) {
+            std::unique_lock<std::mutex> g(mu_);
+            cvDone_.wait(g, [&] { return activeWorkers_ == 0; });
+        }
+        jobs_ = nullptr;
+        order_ = nullptr;
+        cancel_ = nullptr;
+    }
+
+    ContentFlatePool(ContentFlatePool const&) = delete;
+    ContentFlatePool& operator=(ContentFlatePool const&) = delete;
+};
+
+void applyLegacyFlateFallback(QPDFObjectHandle& stream,
+                              QPDFObjectHandle const& filter,
+                              QPDFObjectHandle const& decodeParms,
+                              std::string const& minified,
+                              long long before,
+                              int& count,
+                              long long& saved)
+{
+    uLong bound = compressBound(static_cast<uLong>(minified.size()));
+    std::string packed;
+    packed.resize(static_cast<size_t>(bound));
+    uLong destLen = bound;
+    if (compress2(reinterpret_cast<Bytef*>(&packed[0]), &destLen,
+                  reinterpret_cast<Bytef const*>(minified.data()),
+                  static_cast<uLong>(minified.size()),
+                  Z_BEST_COMPRESSION) != Z_OK) {
+        return;
+    }
+    packed.resize(static_cast<size_t>(destLen));
+    stream.replaceStreamData(packed, filter, decodeParms);
+    long long after = static_cast<long long>(packed.size());
+    if (after < before) {
+        saved += before - after;
+        ++count;
+    }
+}
+
+} // namespace
+
 int pdfcore_minify_content_streams(pdfcore_document_t *doc,
                                    int *streamsMinified,
                                    long long *bytesSavedEstimate)
+{
+    PDFCORE_GUARD_BEGIN
+    return pdfcore_minify_content_streams_cancellable(
+        doc, 0, nullptr, nullptr, streamsMinified, bytesSavedEstimate);
+    PDFCORE_GUARD_END(-1)
+}
+
+int pdfcore_minify_content_streams_ex(pdfcore_document_t *doc,
+                                      int writer_takes_encoded,
+                                      int *streamsMinified,
+                                      long long *bytesSavedEstimate)
+{
+    PDFCORE_GUARD_BEGIN
+    return pdfcore_minify_content_streams_cancellable(
+        doc, writer_takes_encoded, nullptr, nullptr,
+        streamsMinified, bytesSavedEstimate);
+    PDFCORE_GUARD_END(-1)
+}
+
+int pdfcore_minify_content_streams_cancellable(
+    pdfcore_document_t *doc,
+    int writer_takes_encoded,
+    int (*should_continue)(void *context),
+    void *context,
+    int *streamsMinified,
+    long long *bytesSavedEstimate)
 {
     PDFCORE_GUARD_BEGIN
     if (!doc) { return -1; }
     if (streamsMinified) { *streamsMinified = 0; }
     if (bytesSavedEstimate) { *bytesSavedEstimate = 0; }
     try {
+        ContentFlateCancelCheck cancel{should_continue, context};
+        if (cancel.isCancelled()) { return PDFCORE_ERR_CANCELLED; }
+
         // Ziele: Seiten-/Contents + Form-XObjects (Tiling-Patterns bewusst
         // ausgenommen – selten, eigene Semantik, eigener Pass).
         std::set<QPDFObjGen> pageContents;
@@ -10954,9 +11399,148 @@ int pdfcore_minify_content_streams(pdfcore_document_t *doc,
             }
         }
 
+        // Paket B: Vorab kodieren nur, wenn der Aufrufer zusichert, dass der
+        // finale Write diese Bytes übernehmen darf (Single-Write ohne
+        // Linearisierung). Verschlüsselte Eingaben und ein Writer mit Zopfli
+        // (QPDF_ZOPFLI) bleiben auf dem etablierten Weg.
+        bool const preEncode = writer_takes_encoded != 0
+            && !doc->qpdf.isEncrypted() && !Pl_Flate::zopfli_enabled();
+
+        int const level = kContentFlateLevel;
+        size_t const memBudget = kContentFlateParallelBudgetBytes;
+        unsigned const pcores = contentFlatePCoreCount();
+        size_t const encState = contentFlateEncoderStateBytes(level);
+        unsigned maxWorkers = pcores;
+        // Encoder-Zustand darf höchstens 5/8 des Budgets belegen, damit stets
+        // ausreichend Datenbudget für den Batch bleibt.
+        size_t const maxEncBudget = (memBudget * 5) / 8;
+        if (encState > 0 && maxWorkers > 1) {
+            unsigned byMem = static_cast<unsigned>(maxEncBudget / encState);
+            maxWorkers = std::max(1u, std::min(maxWorkers, byMem));
+        }
+
+        size_t const minParallelBytes = (level >= 10)
+            ? (96 * 1024) : (256 * 1024);
+        size_t const minBytesPerWorker = (level >= 10)
+            ? (64 * 1024) : (128 * 1024);
+
         int count = 0;
         long long saved = 0;
+
+        std::unique_ptr<ContentFlatePacker> serialPacker;
+        std::unique_ptr<ContentFlatePool> pool;
+        std::vector<ContentEncodeJob> batch;
+        size_t batchDataBytes = 0;
+        size_t batchInputBytes = 0;
+        size_t batchMaxStream = 0;
+
+        auto ensureSerialPacker = [&]() -> ContentFlatePacker& {
+            if (!serialPacker) {
+                serialPacker = std::make_unique<ContentFlatePacker>(level);
+            }
+            return *serialPacker;
+        };
+
+        auto commitJob = [&](ContentEncodeJob& job) {
+            if (!job.changed) { return; }
+            if (job.packedOk) {
+                long long after = static_cast<long long>(job.packed.size());
+                job.stream.replaceStreamData(
+                    job.packed,
+                    QPDFObjectHandle::newName("/FlateDecode"),
+                    QPDFObjectHandle::newNull());
+                job.stream.setFilterOnWrite(false);
+                if (after < job.before) {
+                    saved += job.before - after;
+                    ++count;
+                }
+            } else {
+                applyLegacyFlateFallback(job.stream, job.filter,
+                                         job.decodeParms, job.input,
+                                         job.before, count, saved);
+            }
+        };
+
+        auto flushBatch = [&]() -> bool {
+            if (batch.empty()) { return true; }
+            if (cancel.isCancelled()) {
+                batch.clear();
+                batchDataBytes = 0;
+                batchInputBytes = 0;
+                batchMaxStream = 0;
+                return false;
+            }
+            bool useParallel = (maxWorkers > 1 && batch.size() >= 2
+                                && batchInputBytes >= minParallelBytes);
+            if (useParallel) {
+                if (!pool) {
+                    unsigned byWork = static_cast<unsigned>(
+                        std::max<size_t>(1, batchInputBytes / minBytesPerWorker));
+                    unsigned want = std::min<unsigned>(
+                        maxWorkers,
+                        std::min<unsigned>(static_cast<unsigned>(batch.size()),
+                                           std::max(2u, byWork)));
+                    serialPacker.reset();
+                    pool = std::make_unique<ContentFlatePool>(
+                        level, want, pcores);
+                }
+                // LPT-Reihenfolge: größte Streams zuerst, minimiert Tail-Latenz.
+                std::vector<size_t> order(batch.size());
+                for (size_t i = 0; i < batch.size(); ++i) { order[i] = i; }
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    return batch[a].input.size() > batch[b].input.size();
+                });
+                pool->runBatch(batch, order, &cancel);
+            } else {
+                for (auto& job : batch) {
+                    if (cancel.isCancelled()) { break; }
+                    std::string minified;
+                    if (!minMinifyOne(job.input, minified)) {
+                        job.changed = false;
+                        std::string().swap(job.input);
+                        continue;
+                    }
+                    job.changed = true;
+                    job.input.swap(minified);
+                    bool ok = pool
+                        ? pool->packSerial(job.input, job.packed)
+                        : ensureSerialPacker().pack(job.input, job.packed);
+                    if (ok) {
+                        job.packedOk = true;
+                        std::string().swap(job.input);
+                    }
+                }
+            }
+            if (cancel.isCancelled()) {
+                batch.clear();
+                batchDataBytes = 0;
+                batchInputBytes = 0;
+                batchMaxStream = 0;
+                return false;
+            }
+            // Übernahme in qpdf deterministisch auf dem besitzenden Thread.
+            for (auto& job : batch) {
+                commitJob(job);
+            }
+            batch.clear();
+            batchDataBytes = 0;
+            batchInputBytes = 0;
+            batchMaxStream = 0;
+            return true;
+        };
+
+        auto batchMemoryFor = [&](size_t nextDataBytes, size_t nextMaxStream) -> size_t {
+            unsigned w = pool ? pool->workerCount() : maxWorkers;
+            // Je Worker: Encoder-Zustand + Verifikationspuffer + Minify-Arbeitsbereich.
+            size_t workerMem = static_cast<size_t>(w) * (encState + 2 * nextMaxStream);
+            return workerMem + nextDataBytes;
+        };
+
         for (auto const& target : targets) {
+            if (cancel.isCancelled()) {
+                batch.clear();
+                return PDFCORE_ERR_CANCELLED;
+            }
             QPDFObjectHandle stream = target.stream;
             QPDFObjectHandle dict = dict_of(stream);
             QPDFObjectHandle filter = dict.getKey("/Filter");
@@ -10975,48 +11559,89 @@ int pdfcore_minify_content_streams(pdfcore_document_t *doc,
                        > static_cast<size_t>(minContentStreamCapBytes)) {
                 continue;
             }
-            std::string minified;
-            if (!minMinifyOne(decoded, minified)) { continue; }
 
-            std::shared_ptr<Buffer> rawBuf = stream.getRawStreamData();
-            long long before =
-                rawBuf ? static_cast<long long>(rawBuf->getSize()) : 0;
-
-            if (plain) {
-                stream.replaceStreamData(minified, filter,
-                                         dict.getKey("/DecodeParms"));
-                long long after =
-                    static_cast<long long>(minified.size());
-                if (after < before) {
-                    saved += before - after;
-                    ++count;
+            if (plain || !preEncode) {
+                std::string minified;
+                if (!minMinifyOne(decoded, minified)) { continue; }
+                std::shared_ptr<Buffer> rawBuf = stream.getRawStreamData();
+                long long before =
+                    rawBuf ? static_cast<long long>(rawBuf->getSize()) : 0;
+                if (plain) {
+                    stream.replaceStreamData(minified, filter,
+                                             dict.getKey("/DecodeParms"));
+                    long long after = static_cast<long long>(minified.size());
+                    if (after < before) {
+                        saved += before - after;
+                        ++count;
+                    }
+                } else {
+                    applyLegacyFlateFallback(stream, filter,
+                                             dict.getKey("/DecodeParms"),
+                                             minified, before, count, saved);
                 }
                 continue;
             }
 
-            // Flate: mit Level 9 zurückschreiben (wie der Struktur-Pass).
-            uLong bound = compressBound(
-                static_cast<uLong>(minified.size()));
-            std::string packed;
-            packed.resize(static_cast<size_t>(bound));
-            uLong destLen = bound;
-            if (compress2(
-                    reinterpret_cast<Bytef*>(&packed[0]), &destLen,
-                    reinterpret_cast<Bytef const*>(minified.data()),
-                    static_cast<uLong>(minified.size()),
-                    Z_BEST_COMPRESSION)
-                != Z_OK) {
+            // Paket B: vorab kodieren (ggf. parallel im Speicherbudget).
+            std::shared_ptr<Buffer> rawBuf = stream.getRawStreamData();
+            long long before =
+                rawBuf ? static_cast<long long>(rawBuf->getSize()) : 0;
+
+            size_t inBytes = decoded.size();
+            size_t itemDataBytes = inBytes + contentFlateMaxOutBound(level, inBytes);
+            bool tooBigForParallel =
+                (inBytes > kContentFlateSingleStreamParallelCap)
+                || (maxWorkers <= 1)
+                || (batchMemoryFor(itemDataBytes, inBytes) > memBudget);
+
+            if (tooBigForParallel) {
+                // Großer Einzelstrom (oder serieller Pfad): direkt seriell.
+                std::string minified;
+                if (!minMinifyOne(decoded, minified)) { continue; }
+                std::string packed;
+                bool ok = pool
+                    ? pool->packSerial(minified, packed)
+                    : ensureSerialPacker().pack(minified, packed);
+                if (ok) {
+                    long long after = static_cast<long long>(packed.size());
+                    stream.replaceStreamData(
+                        packed,
+                        QPDFObjectHandle::newName("/FlateDecode"),
+                        QPDFObjectHandle::newNull());
+                    stream.setFilterOnWrite(false);
+                    if (after < before) {
+                        saved += before - after;
+                        ++count;
+                    }
+                } else {
+                    applyLegacyFlateFallback(stream, filter,
+                                             dict.getKey("/DecodeParms"),
+                                             minified, before, count, saved);
+                }
                 continue;
             }
-            packed.resize(static_cast<size_t>(destLen));
-            stream.replaceStreamData(packed, filter,
-                                     dict.getKey("/DecodeParms"));
-            long long after = static_cast<long long>(packed.size());
-            if (after < before) {
-                saved += before - after;
-                ++count;
+
+            // Passt der nächste Stream noch ins Budget? Sonst Batch flushen.
+            size_t nextData = batchDataBytes + itemDataBytes;
+            size_t nextMax = std::max(batchMaxStream, inBytes);
+            if (!batch.empty() && batchMemoryFor(nextData, nextMax) > memBudget) {
+                if (!flushBatch()) { return PDFCORE_ERR_CANCELLED; }
             }
+
+            ContentEncodeJob job;
+            job.stream = stream;
+            job.filter = filter;
+            job.decodeParms = dict.getKey("/DecodeParms");
+            job.before = before;
+            job.input.swap(decoded);
+            batchDataBytes += itemDataBytes;
+            batchInputBytes += inBytes;
+            batchMaxStream = std::max(batchMaxStream, inBytes);
+            batch.push_back(std::move(job));
         }
+
+        if (!flushBatch()) { return PDFCORE_ERR_CANCELLED; }
+
         if (streamsMinified) { *streamsMinified = count; }
         if (bytesSavedEstimate) { *bytesSavedEstimate = saved; }
         return 0;
@@ -12130,4 +12755,2058 @@ int pdfcore_append_ocr_layer(pdfcore_document_t *doc, int page_index,
         return PDFCORE_ERR_INTERNAL;
     }
     PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
+}
+
+// Type1→CFF: normative Datentabellen der Spezifikationen –
+//   t1cffStandardStrings  = Adobe TN #5176 (CFF 1.0), Appendix A „Standard Strings" (SID 0–390)
+//   t1cffStandardEncoding = Adobe TN #5176, Appendix B / PLRM3 Appendix E.6 „StandardEncoding"
+// Maschinell übernommen aus fontTools 4.69.1 (MIT, © Just van Rossum u. a.;
+// cffLib.cffStandardStrings, encodings.StandardEncoding.StandardEncoding) und
+// mit Scripts/verify-t1cff-tables.py gegen das veröffentlichte fontTools-Wheel
+// (PyPI, SHA-256 dort hinterlegt) Eintrag für Eintrag nachprüfbar. Attribution: NOTICE.
+static char const* const t1cffStandardStrings[391] = {
+    ".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar",
+    "percent", "ampersand", "quoteright", "parenleft", "parenright",
+    "asterisk", "plus", "comma", "hyphen", "period", "slash", "zero", "one",
+    "two", "three", "four", "five", "six", "seven", "eight", "nine", "colon",
+    "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C",
+    "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+    "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash",
+    "bracketright", "asciicircum", "underscore", "quoteleft", "a", "b", "c",
+    "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+    "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
+    "asciitilde", "exclamdown", "cent", "sterling", "fraction", "yen",
+    "florin", "section", "currency", "quotesingle", "quotedblleft",
+    "guillemotleft", "guilsinglleft", "guilsinglright", "fi", "fl", "endash",
+    "dagger", "daggerdbl", "periodcentered", "paragraph", "bullet",
+    "quotesinglbase", "quotedblbase", "quotedblright", "guillemotright",
+    "ellipsis", "perthousand", "questiondown", "grave", "acute", "circumflex",
+    "tilde", "macron", "breve", "dotaccent", "dieresis", "ring", "cedilla",
+    "hungarumlaut", "ogonek", "caron", "emdash", "AE", "ordfeminine",
+    "Lslash", "Oslash", "OE", "ordmasculine", "ae", "dotlessi", "lslash",
+    "oslash", "oe", "germandbls", "onesuperior", "logicalnot", "mu",
+    "trademark", "Eth", "onehalf", "plusminus", "Thorn", "onequarter",
+    "divide", "brokenbar", "degree", "thorn", "threequarters", "twosuperior",
+    "registered", "minus", "eth", "multiply", "threesuperior", "copyright",
+    "Aacute", "Acircumflex", "Adieresis", "Agrave", "Aring", "Atilde",
+    "Ccedilla", "Eacute", "Ecircumflex", "Edieresis", "Egrave", "Iacute",
+    "Icircumflex", "Idieresis", "Igrave", "Ntilde", "Oacute", "Ocircumflex",
+    "Odieresis", "Ograve", "Otilde", "Scaron", "Uacute", "Ucircumflex",
+    "Udieresis", "Ugrave", "Yacute", "Ydieresis", "Zcaron", "aacute",
+    "acircumflex", "adieresis", "agrave", "aring", "atilde", "ccedilla",
+    "eacute", "ecircumflex", "edieresis", "egrave", "iacute", "icircumflex",
+    "idieresis", "igrave", "ntilde", "oacute", "ocircumflex", "odieresis",
+    "ograve", "otilde", "scaron", "uacute", "ucircumflex", "udieresis",
+    "ugrave", "yacute", "ydieresis", "zcaron", "exclamsmall",
+    "Hungarumlautsmall", "dollaroldstyle", "dollarsuperior", "ampersandsmall",
+    "Acutesmall", "parenleftsuperior", "parenrightsuperior", "twodotenleader",
+    "onedotenleader", "zerooldstyle", "oneoldstyle", "twooldstyle",
+    "threeoldstyle", "fouroldstyle", "fiveoldstyle", "sixoldstyle",
+    "sevenoldstyle", "eightoldstyle", "nineoldstyle", "commasuperior",
+    "threequartersemdash", "periodsuperior", "questionsmall", "asuperior",
+    "bsuperior", "centsuperior", "dsuperior", "esuperior", "isuperior",
+    "lsuperior", "msuperior", "nsuperior", "osuperior", "rsuperior",
+    "ssuperior", "tsuperior", "ff", "ffi", "ffl", "parenleftinferior",
+    "parenrightinferior", "Circumflexsmall", "hyphensuperior", "Gravesmall",
+    "Asmall", "Bsmall", "Csmall", "Dsmall", "Esmall", "Fsmall", "Gsmall",
+    "Hsmall", "Ismall", "Jsmall", "Ksmall", "Lsmall", "Msmall", "Nsmall",
+    "Osmall", "Psmall", "Qsmall", "Rsmall", "Ssmall", "Tsmall", "Usmall",
+    "Vsmall", "Wsmall", "Xsmall", "Ysmall", "Zsmall", "colonmonetary",
+    "onefitted", "rupiah", "Tildesmall", "exclamdownsmall", "centoldstyle",
+    "Lslashsmall", "Scaronsmall", "Zcaronsmall", "Dieresissmall",
+    "Brevesmall", "Caronsmall", "Dotaccentsmall", "Macronsmall", "figuredash",
+    "hypheninferior", "Ogoneksmall", "Ringsmall", "Cedillasmall",
+    "questiondownsmall", "oneeighth", "threeeighths", "fiveeighths",
+    "seveneighths", "onethird", "twothirds", "zerosuperior", "foursuperior",
+    "fivesuperior", "sixsuperior", "sevensuperior", "eightsuperior",
+    "ninesuperior", "zeroinferior", "oneinferior", "twoinferior",
+    "threeinferior", "fourinferior", "fiveinferior", "sixinferior",
+    "seveninferior", "eightinferior", "nineinferior", "centinferior",
+    "dollarinferior", "periodinferior", "commainferior", "Agravesmall",
+    "Aacutesmall", "Acircumflexsmall", "Atildesmall", "Adieresissmall",
+    "Aringsmall", "AEsmall", "Ccedillasmall", "Egravesmall", "Eacutesmall",
+    "Ecircumflexsmall", "Edieresissmall", "Igravesmall", "Iacutesmall",
+    "Icircumflexsmall", "Idieresissmall", "Ethsmall", "Ntildesmall",
+    "Ogravesmall", "Oacutesmall", "Ocircumflexsmall", "Otildesmall",
+    "Odieresissmall", "OEsmall", "Oslashsmall", "Ugravesmall", "Uacutesmall",
+    "Ucircumflexsmall", "Udieresissmall", "Yacutesmall", "Thornsmall",
+    "Ydieresissmall", "001.000", "001.001", "001.002", "001.003", "Black",
+    "Bold", "Book", "Light", "Medium", "Regular", "Roman", "Semibold",
+};
+static char const* const t1cffStandardEncoding[256] = {
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", "space", "exclam", "quotedbl", "numbersign",
+    "dollar", "percent", "ampersand", "quoteright", "parenleft", "parenright",
+    "asterisk", "plus", "comma", "hyphen", "period", "slash", "zero", "one",
+    "two", "three", "four", "five", "six", "seven", "eight", "nine", "colon",
+    "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C",
+    "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+    "S", "T", "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash",
+    "bracketright", "asciicircum", "underscore", "quoteleft", "a", "b", "c",
+    "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+    "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
+    "asciitilde", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", "exclamdown",
+    "cent", "sterling", "fraction", "yen", "florin", "section", "currency",
+    "quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft",
+    "guilsinglright", "fi", "fl", ".notdef", "endash", "dagger", "daggerdbl",
+    "periodcentered", ".notdef", "paragraph", "bullet", "quotesinglbase",
+    "quotedblbase", "quotedblright", "guillemotright", "ellipsis",
+    "perthousand", ".notdef", "questiondown", ".notdef", "grave", "acute",
+    "circumflex", "tilde", "macron", "breve", "dotaccent", "dieresis",
+    ".notdef", "ring", "cedilla", ".notdef", "hungarumlaut", "ogonek",
+    "caron", "emdash", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", "AE", ".notdef",
+    "ordfeminine", ".notdef", ".notdef", ".notdef", ".notdef", "Lslash",
+    "Oslash", "OE", "ordmasculine", ".notdef", ".notdef", ".notdef",
+    ".notdef", ".notdef", "ae", ".notdef", ".notdef", ".notdef", "dotlessi",
+    ".notdef", ".notdef", "lslash", "oslash", "oe", "germandbls", ".notdef",
+    ".notdef", ".notdef", ".notdef",
+};
+
+// MARK: - Type1 → CFF (Type1C), verlustfrei mit Selbstprüfung
+//
+// Eingebettete Type1-Programme (/FontFile) sind eexec-verschlüsselt: Flate
+// findet darin praktisch keine Redundanz. Dasselbe Programm als „nacktes"
+// CFF (/FontFile3 /Subtype /Type1C, PDF 1.2) trägt identische Umrisse,
+// Breiten, Hints und Kodierung in typisch 25–40 % der Bytes.
+//
+// Ablauf je Font, alles fail-closed (jede Unklarheit → Font bleibt Type1):
+//   1. Klartext/Binärteil trennen (Length1/Length2, PFB-Segmente, Hex-eexec).
+//   2. eexec- und Charstring-Entschlüsselung, Private-Dict + Subrs +
+//      CharStrings lesen.
+//   3. Jede Glyphe mit einem Type1-Interpreter auf absolute 16.16-Umrisse
+//      auflösen (Subrs inline, Flex → zwei Kurven wie in FreeType,
+//      Hint-Replacement → hintmask). seac, sbw, MM-/Counter-OtherSubrs und
+//      PaintType ≠ 0 werden verweigert.
+//   4. Type2-Charstrings + CFF schreiben.
+//   5. Das geschriebene CFF unabhängig zurücklesen (INDEX/DICT/charset/
+//      Encoding/Type2-Interpreter) und Glyphe für Glyphe gegen Schritt 3
+//      vergleichen: Breite, jedes Pfadsegment, jede Hint-Menge und jede
+//      Code→Glyphe-Zuordnung müssen exakt übereinstimmen.
+namespace t1cff {
+
+typedef long long fx;            // 16.16-Festkomma in 64 Bit
+static fx const ONE = 65536;
+
+// Wertebereich jeder Koordinate/Breite/Stem-Angabe im Interpreter: |v| ≤ 2^46
+// (Ganzzahlteil ≤ 2^30). Operanden auf dem Stack sind ≤ 2^47 (int32 · 2^16);
+// Summen aus einem geprüften Zustand und ≤ 3 Operanden bleiben < 2^49, also
+// weit unter 2^63 – nach JEDER Zustandsänderung wird gegen FX_MAX geprüft,
+// sodass kein Überlauf (UB) entstehen kann. Werte außerhalb wären in Type2
+// ohnehin nicht kodierbar (putT2Num: ±32767 ganz, int32 als 16.16).
+static fx const FX_MAX = static_cast<fx>(1) << 46;
+static inline bool inRange(fx v) { return v >= -FX_MAX && v <= FX_MAX; }
+
+/// Grenzen je Font. Die Rekursionstiefe allein deckelt die Arbeit nicht
+/// (eine Subr, die eine andere zweimal ruft, verdoppelt sie je Ebene, und das
+/// je Glyphe) – darum zählt ein kumulatives Budget über ALLE Subr-Aufrufe und
+/// Glyphen eines Fonts, inklusive Rückleseprüfung.
+struct Limits {
+    size_t   decodedBytes;   // dekodiertes /FontFile-Programm (beim Lesen erzwungen)
+    uint64_t steps;          // interpretierte Charstring-Bytes (Type1 + Type2-Rücklesen)
+    uint64_t units;          // erzeugte Pfadsegmente + Stems + Hint-Sätze (Speicher)
+    size_t   cffBytes;       // geschriebenes CFF
+};
+// Kalibriert am Korpus (größter realer Font: Messwerte im Abnahmebericht);
+// units = 2 Mio. · sizeof(Seg) ≈ 128 MB Spitzenbedarf.
+static Limits const kDefaultLimits = { size_t(16) << 20, 50000000ull, 2000000ull, size_t(16) << 20 };
+
+struct Budget {
+    Limits lim;
+    uint64_t steps = 0, units = 0;
+    bool exhausted = false;
+    explicit Budget(Limits const& l) : lim(l) {}
+    bool step(uint64_t n, std::string& why) {
+        steps += n;
+        if (steps > lim.steps) { exhausted = true; why = "budget: steps"; return false; }
+        return true;
+    }
+    bool unit(uint64_t n, std::string& why) {
+        units += n;
+        if (units > lim.units) { exhausted = true; why = "budget: units"; return false; }
+        return true;
+    }
+};
+
+struct Stem { fx pos; fx width; bool operator<(Stem const& o) const {
+    return pos != o.pos ? pos < o.pos : width < o.width; }
+    bool operator==(Stem const& o) const { return pos == o.pos && width == o.width; } };
+
+struct Seg { char op; fx v[6]; int mask; };   // 'M','L','C' oder 'H' (mask = Hint-Satz)
+
+struct Glyph {
+    std::string name;
+    fx width = 0;
+    std::vector<std::vector<Stem>> hsets;   // je Hint-Satz: h-Stems
+    std::vector<std::vector<Stem>> vsets;   // je Hint-Satz: v-Stems
+    std::vector<Seg> segs;
+    std::string t2;                         // kodierter Type2-Charstring
+};
+
+struct Font {
+    std::string fontName;
+    std::vector<std::string> fontMatrix;    // Tokens (6) oder leer
+    std::vector<std::string> fontBBox;      // Tokens (4)
+    bool standardEncoding = true;
+    std::vector<std::string> encoding;      // 256 Namen (leer = .notdef), falls custom
+    std::map<std::string, std::string> info;  // version/Notice/… (Rohbytes)
+    std::map<std::string, std::string> infoNum; // ItalicAngle/…
+    int isFixedPitch = -1;
+    long long uniqueID = -1;                // Top DICT 13 (falls vorhanden)
+    std::vector<long long> xuid;            // Top DICT 14
+    // Metadaten ohne eigenen CFF-Operator (FSType, /ascent, …): wörtlich als
+    // PostScript-Definitionen im Top-DICT-Operator 12 21 (TN #5176 §9,
+    // so auch Adobe makeotf/tx). Reihenfolge = Quelle; Rücklesen prüft.
+    std::vector<std::pair<std::string, std::string>> psDefs;  // key → Werttext
+    std::map<std::string, std::vector<std::string>> privArrays;
+    std::map<std::string, std::string> privNums;
+    int forceBold = -1;
+    int lenIV = 4;
+    std::map<int, std::string> subrs;       // entschlüsselt
+    std::vector<std::pair<std::string, std::string>> charStrings; // Reihenfolge
+};
+
+// ---------------------------------------------------------------- Tokenizer
+
+struct Tok {
+    enum Kind { End, Num, Real, Name, Lit, Str, Hex, LBrack, RBrack, LBrace, RBrace } kind;
+    std::string text;      // Name ohne '/', Zahl als Text, Str dekodiert
+    long long ival = 0;
+};
+
+static bool isWs(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == 0;
+}
+static bool isDelim(unsigned char c) {
+    return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']'
+        || c == '{' || c == '}' || c == '/' || c == '%';
+}
+
+struct Lexer {
+    std::string const& s;
+    size_t p;
+    size_t end;
+    Lexer(std::string const& str, size_t start, size_t stop) : s(str), p(start), end(stop) {}
+
+    bool next(Tok& t) {
+        for (;;) {
+            while (p < end && isWs(static_cast<unsigned char>(s[p]))) { ++p; }
+            if (p >= end) { t.kind = Tok::End; return true; }
+            if (s[p] == '%') { while (p < end && s[p] != '\n' && s[p] != '\r') { ++p; } continue; }
+            break;
+        }
+        unsigned char c = static_cast<unsigned char>(s[p]);
+        t.text.clear(); t.ival = 0;
+        if (c == '[') { ++p; t.kind = Tok::LBrack; return true; }
+        if (c == ']') { ++p; t.kind = Tok::RBrack; return true; }
+        if (c == '{') { ++p; t.kind = Tok::LBrace; return true; }
+        if (c == '}') { ++p; t.kind = Tok::RBrace; return true; }
+        if (c == '(') {
+            ++p; int depth = 1;
+            while (p < end) {
+                char ch = s[p++];
+                if (ch == '\\') {
+                    if (p >= end) { return false; }
+                    char e = s[p++];
+                    switch (e) {
+                    case 'n': t.text += '\n'; break; case 'r': t.text += '\r'; break;
+                    case 't': t.text += '\t'; break; case 'b': t.text += '\b'; break;
+                    case 'f': t.text += '\f'; break;
+                    case '\r': if (p < end && s[p] == '\n') { ++p; } break;
+                    case '\n': break;
+                    default:
+                        if (e >= '0' && e <= '7') {
+                            int v = e - '0';
+                            for (int k = 0; k < 2 && p < end && s[p] >= '0' && s[p] <= '7'; ++k) {
+                                v = v * 8 + (s[p++] - '0');
+                            }
+                            t.text += static_cast<char>(v & 0xFF);
+                        } else { t.text += e; }
+                    }
+                    continue;
+                }
+                if (ch == '(') { ++depth; } else if (ch == ')') { if (--depth == 0) { break; } }
+                t.text += ch;
+            }
+            if (depth != 0) { return false; }
+            t.kind = Tok::Str; return true;
+        }
+        if (c == '<') {
+            ++p; std::string hex;
+            while (p < end && s[p] != '>') { if (!isWs(static_cast<unsigned char>(s[p]))) { hex += s[p]; } ++p; }
+            if (p >= end) { return false; }
+            ++p;
+            if (hex.size() % 2) { hex += '0'; }
+            // Ohne Ausnahmen: std::stoi wirft bei Nicht-Hex bzw. liest „1g" still als 1.
+            auto nib = [](char h) -> int {
+                if (h >= '0' && h <= '9') { return h - '0'; }
+                if (h >= 'a' && h <= 'f') { return h - 'a' + 10; }
+                if (h >= 'A' && h <= 'F') { return h - 'A' + 10; }
+                return -1;
+            };
+            for (size_t i = 0; i < hex.size(); i += 2) {
+                int hi = nib(hex[i]), lo = nib(hex[i + 1]);
+                if (hi < 0 || lo < 0) { return false; }
+                t.text += static_cast<char>((hi << 4) | lo);
+            }
+            t.kind = Tok::Hex; return true;
+        }
+        if (c == '>' || c == ')') { return false; }
+        bool lit = false;
+        if (c == '/') { lit = true; ++p; }
+        size_t b = p;
+        while (p < end && !isWs(static_cast<unsigned char>(s[p])) && !isDelim(static_cast<unsigned char>(s[p]))) { ++p; }
+        t.text = s.substr(b, p - b);
+        if (lit) { t.kind = Tok::Lit; return true; }
+        // Zahl?
+        std::string const& x = t.text;
+        if (!x.empty()) {
+            size_t i = 0; bool neg = false;
+            if (x[0] == '+' || x[0] == '-') { neg = x[0] == '-'; i = 1; }
+            bool allDigits = i < x.size();
+            for (size_t k = i; k < x.size(); ++k) { if (x[k] < '0' || x[k] > '9') { allDigits = false; break; } }
+            if (allDigits && x.size() - i <= 15) {
+                long long v = 0; for (size_t k = i; k < x.size(); ++k) { v = v * 10 + (x[k] - '0'); }
+                t.ival = neg ? -v : v; t.kind = Tok::Num; return true;
+            }
+            char* e = nullptr;
+            errno = 0;
+            std::strtod(x.c_str(), &e);
+            if (e && *e == 0 && errno == 0 && (std::isdigit(static_cast<unsigned char>(x.back())) || x.back() == '.')) {
+                bool hasDigit = false;
+                for (char ch : x) { if (std::isdigit(static_cast<unsigned char>(ch))) { hasDigit = true; } }
+                if (hasDigit && x.find('#') == std::string::npos) { t.kind = Tok::Real; return true; }
+            }
+        }
+        t.kind = Tok::Name; return true;
+    }
+};
+
+// ------------------------------------------------------------ Entschlüsseln
+
+static std::string decrypt(std::string const& in, size_t from, size_t to, unsigned short r, int skip) {
+    std::string out;
+    out.reserve(to > from ? to - from : 0);
+    unsigned short const c1 = 52845, c2 = 22719;
+    for (size_t i = from; i < to; ++i) {
+        unsigned char c = static_cast<unsigned char>(in[i]);
+        out += static_cast<char>(c ^ (r >> 8));
+        r = static_cast<unsigned short>((c + r) * c1 + c2);
+    }
+    if (skip > 0) { if (out.size() < static_cast<size_t>(skip)) { return std::string(); } out.erase(0, static_cast<size_t>(skip)); }
+    return out;
+}
+
+static bool isHexDigit(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+// ------------------------------------------------------------ Parser
+
+static bool readNumberArray(Lexer& lx, std::vector<std::string>& out) {
+    Tok t;
+    if (!lx.next(t)) { return false; }
+    if (t.kind != Tok::LBrack && t.kind != Tok::LBrace) { return false; }
+    Tok::Kind close = t.kind == Tok::LBrack ? Tok::RBrack : Tok::RBrace;
+    for (;;) {
+        if (!lx.next(t)) { return false; }
+        if (t.kind == close) { return true; }
+        if (t.kind != Tok::Num && t.kind != Tok::Real) { return false; }
+        out.push_back(t.text);
+        if (out.size() > 64) { return false; }
+    }
+}
+
+static bool parseCleartext(std::string const& s, size_t end, Font& f, std::string& why) {
+    Lexer lx(s, 0, end);
+    Tok t;
+    bool sawEncoding = false;
+    int procDepth = 0;   // Literale in Prozeduren {…} sind Code, keine Font-Definitionen
+    while (lx.next(t) && t.kind != Tok::End) {
+        if (t.kind == Tok::LBrace) { ++procDepth; continue; }
+        if (t.kind == Tok::RBrace) { if (--procDepth < 0) { why = "cleartext braces"; return false; } continue; }
+        if (t.kind != Tok::Lit || procDepth > 0) { continue; }
+        std::string key = t.text;
+        size_t save = lx.p;
+        if (key == "FontName") {
+            Tok v; if (!lx.next(v)) { why = "FontName"; return false; }
+            if (v.kind == Tok::Lit) { if (f.fontName.empty()) { f.fontName = v.text; } } else { lx.p = save; }
+        } else if (key == "PaintType") {
+            Tok v; if (!lx.next(v)) { why = "PaintType"; return false; }
+            if (v.kind == Tok::Num) { if (v.ival != 0) { why = "PaintType != 0"; return false; } } else { lx.p = save; }
+        } else if (key == "FontType") {
+            Tok v; if (!lx.next(v)) { why = "FontType"; return false; }
+            if (v.kind == Tok::Num) { if (v.ival != 1) { why = "FontType"; return false; } } else { lx.p = save; }
+        } else if (key == "FontMatrix") {
+            std::vector<std::string> m;
+            if (readNumberArray(lx, m) && m.size() == 6) {
+                // Mehrfachdefinitionen: Leser sind uneins (erste vs. letzte) → verweigern.
+                if (!f.fontMatrix.empty() && f.fontMatrix != m) { why = "conflicting FontMatrix"; return false; }
+                f.fontMatrix = m;
+            } else { lx.p = save; }
+        } else if (key == "FontBBox") {
+            std::vector<std::string> m;
+            if (readNumberArray(lx, m) && m.size() == 4) {
+                if (!f.fontBBox.empty() && f.fontBBox != m) { why = "conflicting FontBBox"; return false; }
+                f.fontBBox = m;
+            } else { lx.p = save; }
+        } else if (key == "WeightVector" || key == "BlendDesignPositions" || key == "BlendAxisTypes"
+                   || key == "CDevProc" || key == "Metrics" || key == "Metrics2") {
+            why = "unsupported /" + key; return false;
+        } else if (key == "version" || key == "Notice" || key == "Copyright" || key == "FullName"
+                   || key == "FamilyName" || key == "Weight") {
+            // Nicht übernehmbare Form oder widersprüchliche Doppeldefinition → Type1 bleibt.
+            Tok v; if (!lx.next(v) || !(v.kind == Tok::Str || v.kind == Tok::Hex)) { why = "/" + key + " form"; return false; }
+            auto it = f.info.find(key);
+            if (it != f.info.end() && it->second != v.text) { why = "conflicting /" + key; return false; }
+            f.info[key] = v.text;
+        } else if (key == "ItalicAngle" || key == "UnderlinePosition" || key == "UnderlineThickness") {
+            Tok v; if (!lx.next(v) || !(v.kind == Tok::Num || v.kind == Tok::Real)) { why = "/" + key + " form"; return false; }
+            auto it = f.infoNum.find(key);
+            if (it != f.infoNum.end() && it->second != v.text) { why = "conflicting /" + key; return false; }
+            f.infoNum[key] = v.text;
+        } else if (key == "isFixedPitch") {
+            Tok v; if (!lx.next(v) || !(v.kind == Tok::Name && (v.text == "true" || v.text == "false"))) { why = "/isFixedPitch form"; return false; }
+            int fp = v.text == "true";
+            if (f.isFixedPitch != -1 && f.isFixedPitch != fp) { why = "conflicting /isFixedPitch"; return false; }
+            f.isFixedPitch = fp;
+        } else if (key == "FontInfo") {
+            // `/FontInfo n dict dup begin … end readonly def` – die Einträge
+            // folgen als eigene Schlüssel und laufen durch diese Kette.
+        } else if (key == "UniqueID") {
+            Tok v;
+            if (!lx.next(v) || v.kind != Tok::Num || v.ival < 0 || v.ival > 0x7FFFFFFF) { why = "/UniqueID form"; return false; }
+            if (f.uniqueID >= 0 && f.uniqueID != v.ival) { why = "conflicting /UniqueID"; return false; }
+            f.uniqueID = v.ival;
+        } else if (key == "XUID") {
+            Tok v; std::vector<long long> xs;
+            if (!lx.next(v) || v.kind != Tok::LBrack) { why = "/XUID form"; return false; }
+            for (;;) {
+                if (!lx.next(v)) { why = "/XUID form"; return false; }
+                if (v.kind == Tok::RBrack) { break; }
+                if (v.kind != Tok::Num || v.ival < -0x7FFFFFFFLL || v.ival > 0x7FFFFFFFLL || xs.size() >= 16) { why = "/XUID form"; return false; }
+                xs.push_back(v.ival);
+            }
+            if (xs.empty() || (!f.xuid.empty() && f.xuid != xs)) { why = "/XUID"; return false; }
+            f.xuid = xs;
+        } else if (key == "WMode" || key == "StrokeWidth") {
+            // CFF (nicht-CID) kennt kein WMode; StrokeWidth wirkt nur bei
+            // PaintType 2. Nur der Standardwert 0 ist verlustfrei.
+            Tok v;
+            if (!lx.next(v) || !((v.kind == Tok::Num && v.ival == 0)
+                                 || (v.kind == Tok::Real && std::strtod(v.text.c_str(), nullptr) == 0.0))) {
+                why = "/" + key + " != 0"; return false;
+            }
+        } else if (key != "Encoding") {
+            // Unbekannter Schlüssel (FSType, /ascent, …): nur die einfache
+            // Definitionsform `/k <Zahl|Bool|/Name|(ASCII)> [readonly|noaccess|executeonly] def`
+            // wird wörtlich in den PostScript-Operator (12 21) übernommen und
+            // beim Rücklesen geprüft. Jede andere Form (Arrays, Prozeduren,
+            // Operanden-Nutzung, Doppeldefinition) → Font bleibt Type1.
+            Tok v; std::string val;
+            if (!lx.next(v)) { why = "/" + key + " form"; return false; }
+            // Operand eines Operators (`FontDirectory/CMR10 known`, `/X findfont`)
+            // ist keine Definition: Position zurück, weiter.
+            if (v.kind == Tok::Name && v.text != "true" && v.text != "false") { lx.p = save; continue; }
+            if (v.kind == Tok::Num || v.kind == Tok::Real) { val = v.text; }
+            else if (v.kind == Tok::Name && (v.text == "true" || v.text == "false")) { val = v.text; }
+            else if (v.kind == Tok::Lit && !v.text.empty()) { val = "/" + v.text; }
+            else if (v.kind == Tok::Str) {
+                for (unsigned char ch : v.text) {
+                    if (ch < 0x20 || ch > 0x7E || ch == '(' || ch == ')' || ch == '\\') { why = "/" + key + " string"; return false; }
+                }
+                val = "(" + v.text + ")";
+            } else { why = "unsupported /" + key; return false; }
+            bool isDef = false;
+            for (;;) {
+                Tok d; size_t at = lx.p;
+                if (!lx.next(d)) { why = "unsupported /" + key; return false; }
+                if (d.kind == Tok::Name && d.text == "def") { isDef = true; break; }
+                if (d.kind == Tok::Name && (d.text == "readonly" || d.text == "noaccess" || d.text == "executeonly")) { continue; }
+                // `… put`/`store` o. Ä. schreibt in ein Dict, das wir nicht
+                // nachbilden → Type1 bleibt. Sonst: Operanden-Nutzung.
+                if (d.kind == Tok::Name && (d.text == "put" || d.text == "store")) { why = "unsupported /" + key + " put"; return false; }
+                // Unbekanntes Unter-Dict (`/X n dict dup begin … end def`): seine
+                // Einträge würden sonst flach als Top-Level-Metadaten erscheinen.
+                if (d.kind == Tok::Name && d.text == "dict") { why = "unsupported sub-dict /" + key; return false; }
+                lx.p = at; break;
+            }
+            if (!isDef) { continue; }
+            bool dup = false;
+            for (auto const& kv : f.psDefs) {
+                if (kv.first == key) { if (kv.second != val) { why = "conflicting /" + key; return false; } dup = true; }
+            }
+            if (!dup) {
+                if (f.psDefs.size() >= 64) { why = "too many metadata keys"; return false; }
+                f.psDefs.emplace_back(key, val);
+            }
+        } else if (key == "Encoding") {
+            // poppler nimmt die ERSTE, PostScript/FreeType die LETZTE
+            // Definition – bei mehr als einer bleibt der Font Type1.
+            if (sawEncoding) { why = "multiple /Encoding"; return false; }
+            sawEncoding = true;
+            Tok v; if (!lx.next(v)) { why = "Encoding"; return false; }
+            if (v.kind == Tok::Name && v.text == "StandardEncoding") { f.standardEncoding = true; continue; }
+            f.standardEncoding = false;
+            f.encoding.assign(256, std::string());
+            if (v.kind == Tok::LBrack) {
+                for (int i = 0;; ++i) {
+                    Tok n; if (!lx.next(n)) { why = "Encoding array"; return false; }
+                    if (n.kind == Tok::RBrack) { break; }
+                    if (n.kind != Tok::Lit || i >= 256) { why = "Encoding array"; return false; }
+                    if (n.text != ".notdef") { f.encoding[static_cast<size_t>(i)] = n.text; }
+                }
+                continue;
+            }
+            if (v.kind != Tok::Num) { why = "Encoding form"; return false; }
+            // `256 array 0 1 255 {1 index exch /.notdef put} for` dann `dup c /n put`
+            // bis `readonly def` / `def`.
+            for (;;) {
+                Tok n; if (!lx.next(n)) { why = "Encoding"; return false; }
+                if (n.kind == Tok::End) { why = "Encoding unterminated"; return false; }
+                if (n.kind == Tok::Name && n.text == "def") { break; }
+                if (n.kind == Tok::LBrace) {   // Initialisierungsprozedur überspringen
+                    int depth = 1;
+                    while (depth > 0) {
+                        Tok q; if (!lx.next(q) || q.kind == Tok::End) { why = "Encoding proc"; return false; }
+                        if (q.kind == Tok::LBrace) { ++depth; } else if (q.kind == Tok::RBrace) { --depth; }
+                    }
+                    continue;
+                }
+                if (n.kind == Tok::Name && n.text == "dup") {
+                    Tok c, nm, put;
+                    if (!lx.next(c) || !lx.next(nm) || !lx.next(put)) { why = "Encoding entry"; return false; }
+                    if (c.kind != Tok::Num || c.ival < 0 || c.ival > 255 || nm.kind != Tok::Lit
+                        || put.kind != Tok::Name || put.text != "put") { why = "Encoding entry"; return false; }
+                    f.encoding[static_cast<size_t>(c.ival)] = nm.text == ".notdef" ? std::string() : nm.text;
+                }
+            }
+        }
+    }
+    if (!sawEncoding) { why = "no Encoding"; return false; }
+    if (f.fontName.empty() || f.fontBBox.size() != 4) { why = "FontName/FontBBox missing"; return false; }
+    return true;
+}
+
+static bool isRD(std::string const& n) { return n == "RD" || n == "-|"; }
+
+static bool parsePrivate(std::string const& d, Font& f, std::string& why) {
+    Lexer lx(d, 0, d.size());
+    std::vector<Tok> hist;   // letzte Tokens
+    std::set<std::string> names;
+    Tok t;
+    std::string pendingKey;
+    // Werte, die wir übernehmen: Arrays und Einzelwerte.
+    static char const* const arrayKeys[] = { "BlueValues", "OtherBlues", "FamilyBlues",
+        "FamilyOtherBlues", "StemSnapH", "StemSnapV", "StdHW", "StdVW" };
+    static char const* const numKeys[] = { "BlueScale", "BlueShift", "BlueFuzz",
+        "LanguageGroup", "ExpansionFactor" };
+    bool sawLenIV = false;
+    while (true) {
+        size_t before = lx.p;
+        (void)before;
+        if (!lx.next(t)) { why = "private lex"; return false; }
+        if (t.kind == Tok::End) { break; }
+        if (t.kind == Tok::Name && t.text == "closefile") { break; }
+        if (t.kind == Tok::Lit) {
+            std::string const& k = t.text;
+            bool handled = false;
+            for (char const* ak : arrayKeys) {
+                if (k == ak) {
+                    size_t save = lx.p;
+                    std::vector<std::string> vals;
+                    if (readNumberArray(lx, vals)) {
+                        auto it = f.privArrays.find(k);
+                        if (it != f.privArrays.end() && it->second != vals) { why = "conflicting /" + k; return false; }
+                        f.privArrays[k] = vals;
+                        handled = true;
+                    } else { lx.p = save; }
+                }
+            }
+            for (char const* nk : numKeys) {
+                if (k == nk) {
+                    size_t save = lx.p; Tok v;
+                    if (lx.next(v) && (v.kind == Tok::Num || v.kind == Tok::Real)) {
+                        auto it = f.privNums.find(k);
+                        if (it != f.privNums.end() && it->second != v.text) { why = "conflicting /" + k; return false; }
+                        f.privNums[k] = v.text;
+                        handled = true;
+                    } else { lx.p = save; }
+                }
+            }
+            if (k == "lenIV") {
+                size_t save = lx.p; Tok v;
+                if (lx.next(v) && v.kind == Tok::Num) {
+                    // Bereich VOR dem int-Cast prüfen (Token bis 15 Ziffern).
+                    if (v.ival < -1 || v.ival > 255) { why = "/lenIV range"; return false; }
+                    if (sawLenIV && f.lenIV != static_cast<int>(v.ival)) { why = "conflicting /lenIV"; return false; }
+                    if (!f.subrs.empty() || !f.charStrings.empty()) { why = "late /lenIV"; return false; }
+                    f.lenIV = static_cast<int>(v.ival); sawLenIV = true; handled = true;
+                }
+                else { lx.p = save; }
+            }
+            if (k == "ForceBold") {
+                size_t save = lx.p; Tok v;
+                if (lx.next(v) && v.kind == Tok::Name && (v.text == "true" || v.text == "false")) {
+                    int fb = v.text == "true";
+                    if (f.forceBold != -1 && f.forceBold != fb) { why = "conflicting /ForceBold"; return false; }
+                    f.forceBold = fb; handled = true;
+                } else { lx.p = save; }
+            }
+            if (k == "OtherSubrs") {
+                // Nur die Standard-OtherSubrs (Flex/Hint-Replacement) werden
+                // interpretiert; ein abweichender Satz fällt beim Aufruf auf.
+            }
+            if (handled) { hist.clear(); continue; }
+        }
+        if (t.kind == Tok::Name && isRD(t.text) && !hist.empty() && hist.back().kind == Tok::Num) {
+            long long len = hist.back().ival;
+            if (len < 0 || lx.p + 1 + static_cast<size_t>(len) > d.size()) { why = "RD length"; return false; }
+            size_t start = lx.p + 1;    // genau EIN Trennzeichen
+            std::string bin = d.substr(start, static_cast<size_t>(len));
+            lx.p = start + static_cast<size_t>(len);
+            std::string plain = f.lenIV < 0 ? bin
+                : decrypt(bin, 0, bin.size(), 4330, f.lenIV);
+            if (f.lenIV >= 0 && bin.size() < static_cast<size_t>(f.lenIV)) { why = "charstring < lenIV"; return false; }
+            size_t n = hist.size();
+            if (n >= 3 && hist[n - 2].kind == Tok::Num && hist[n - 3].kind == Tok::Name && hist[n - 3].text == "dup") {
+                long long rawIdx = hist[n - 2].ival;   // vor dem Cast prüfen
+                if (rawIdx < 0 || rawIdx > 65535) { why = "subr index"; return false; }
+                int idx = static_cast<int>(rawIdx);
+                if (f.subrs.count(idx)) { why = "duplicate subr"; return false; }
+                f.subrs[idx] = plain;
+            } else if (n >= 2 && hist[n - 2].kind == Tok::Lit) {
+                std::string const& gname = hist[n - 2].text;
+                if (!names.insert(gname).second) { why = "duplicate glyph " + gname; return false; }
+                f.charStrings.emplace_back(gname, plain);
+            } else {
+                why = "RD context"; return false;
+            }
+            hist.clear();
+            continue;
+        }
+        hist.push_back(t);
+        if (hist.size() > 4) { hist.erase(hist.begin()); }
+    }
+    if (f.charStrings.empty()) { why = "no CharStrings"; return false; }
+    if (names.count(".notdef") == 0) { why = "no .notdef"; return false; }
+    return true;
+}
+
+// ---------------------------------------------------- Type1-Interpreter
+
+/// Wie FT_DivFix (rundend), Operanden in 16.16. Operanden sind Stackwerte
+/// (|v| ≤ 2^47), also passt a << 16 in __int128. false, wenn das Ergebnis
+/// FX_MAX überschreitet oder b == 0.
+static bool divFix(fx a, fx b, fx& out) {
+    if (b == 0 || a < -(static_cast<fx>(1) << 47) || a > (static_cast<fx>(1) << 47)
+        || b < -(static_cast<fx>(1) << 47) || b > (static_cast<fx>(1) << 47)) { return false; }
+    int s = 1;
+    if (a < 0) { a = -a; s = -s; }
+    if (b < 0) { b = -b; s = -s; }
+    __int128 q = ((static_cast<__int128>(a) << 16) + (b >> 1)) / b;
+    if (q > FX_MAX) { return false; }
+    fx r = static_cast<fx>(q);
+    out = s < 0 ? -r : r;
+    return true;
+}
+
+struct T1Interp {
+    Font const& font;
+    Glyph& g;
+    std::string& why;
+    Budget& budget;              // kumulativ je Font (alle Glyphen, alle Subr-Aufrufe)
+    std::vector<fx> st;
+    std::vector<fx> ps;          // OtherSubr-Ergebnisse (pop liest von vorn)
+    size_t psPos = 0;
+    fx x = 0, y = 0, sbx = 0;
+    bool haveWidth = false, ended = false, pathStarted = false;
+    bool flex = false;
+    std::vector<std::pair<fx, fx>> flexPts;
+    bool pendingMask = false;
+    int depth = 0;
+
+    T1Interp(Font const& f, Glyph& gl, std::string& w, Budget& b) : font(f), g(gl), why(w), budget(b) {}
+
+    bool emit(Seg const& s) {
+        if (!budget.unit(1, why)) { return false; }
+        g.segs.push_back(s);
+        return true;
+    }
+    bool newSet() {
+        if (!budget.unit(1, why)) { return false; }
+        g.hsets.emplace_back(); g.vsets.emplace_back();
+        return true;
+    }
+    bool ensureSet() {
+        if (g.hsets.empty()) { return newSet(); }
+        return true;
+    }
+    bool posOK() {
+        if (!inRange(x) || !inRange(y)) { why = "coord range"; return false; }
+        return true;
+    }
+    bool pathOp() {
+        if (!haveWidth) { why = "path before hsbw"; return false; }
+        if (!pathStarted) {
+            pathStarted = true;
+            if (!g.hsets.empty() && !emit({ 'H', {0,0,0,0,0,0}, 0 })) { return false; }
+            pendingMask = false;
+        } else if (pendingMask) {
+            if (!emit({ 'H', {0,0,0,0,0,0}, static_cast<int>(g.hsets.size()) - 1 })) { return false; }
+            pendingMask = false;
+        }
+        return true;
+    }
+    bool moveTo(fx dx, fx dy) {
+        if (flex) { x += dx; y += dy; return posOK(); }   // Flex sammelt Punkte über othersubr 2
+        if (!pathOp()) { return false; }
+        x += dx; y += dy;
+        if (!posOK()) { return false; }
+        return emit({ 'M', {x, y, 0, 0, 0, 0}, 0 });
+    }
+    bool lineTo(fx dx, fx dy) {
+        if (flex) { why = "line in flex"; return false; }
+        if (!pathOp()) { return false; }
+        x += dx; y += dy;
+        if (!posOK()) { return false; }
+        return emit({ 'L', {x, y, 0, 0, 0, 0}, 0 });
+    }
+    bool curveTo(fx a, fx b, fx c, fx d, fx e, fx f2) {
+        if (flex) { why = "curve in flex"; return false; }
+        if (!pathOp()) { return false; }
+        // x geprüft (≤ 2^46), a..f2 Stackwerte (≤ 2^47): Summen < 2^49.
+        fx x1 = x + a, y1 = y + b, x2 = x1 + c, y2 = y1 + d, x3 = x2 + e, y3 = y2 + f2;
+        if (!inRange(x1) || !inRange(y1) || !inRange(x2) || !inRange(y2) || !inRange(x3) || !inRange(y3)) {
+            why = "coord range"; return false;
+        }
+        if (!emit({ 'C', {x1, y1, x2, y2, x3, y3}, 0 })) { return false; }
+        x = x3; y = y3;
+        return true;
+    }
+    bool stem(bool horizontal, fx pos, fx width) {
+        if (!haveWidth) { why = "stem before hsbw"; return false; }
+        if (pathStarted && !pendingMask) { why = "stem after path without replacement"; return false; }
+        if (!ensureSet() || !budget.unit(1, why)) { return false; }
+        fx p = horizontal ? pos : pos + sbx;
+        if (!inRange(p) || !inRange(width)) { why = "stem range"; return false; }
+        if (horizontal) { g.hsets.back().push_back({ p, width }); }
+        else { g.vsets.back().push_back({ p, width }); }
+        return true;
+    }
+
+    bool run(std::string const& cs) {
+        if (++depth > 12) { why = "subr depth"; return false; }
+        size_t i = 0;
+        while (i < cs.size() && !ended) {
+            // Ein Schritt je gelesenem Operator-/Zahl-Byte, kumulativ über alle
+            // Subr-Aufrufe und Glyphen des Fonts (Tiefe allein deckelt nichts).
+            if (!budget.step(1, why)) { return false; }
+            unsigned char v = static_cast<unsigned char>(cs[i++]);
+            if (v >= 32) {
+                fx val;
+                if (v <= 246) { val = static_cast<fx>(static_cast<int>(v) - 139); }
+                else if (v <= 250) { if (i >= cs.size()) { why = "num"; return false; }
+                    val = static_cast<fx>((static_cast<int>(v) - 247) * 256 + static_cast<unsigned char>(cs[i++]) + 108); }
+                else if (v <= 254) { if (i >= cs.size()) { why = "num"; return false; }
+                    val = static_cast<fx>(-(static_cast<int>(v) - 251) * 256 - static_cast<unsigned char>(cs[i++]) - 108); }
+                else {
+                    if (i + 4 > cs.size()) { why = "num32"; return false; }
+                    int32_t n = static_cast<int32_t>(
+                        (static_cast<uint32_t>(static_cast<unsigned char>(cs[i])) << 24)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(cs[i + 1])) << 16)
+                        | (static_cast<uint32_t>(static_cast<unsigned char>(cs[i + 2])) << 8)
+                        | static_cast<uint32_t>(static_cast<unsigned char>(cs[i + 3])));
+                    i += 4; val = n;
+                }
+                st.push_back(val * ONE);
+                if (st.size() > 64) { why = "stack"; return false; }
+                continue;
+            }
+            int op = v;
+            if (v == 12) { if (i >= cs.size()) { why = "esc"; return false; } op = 1200 + static_cast<unsigned char>(cs[i++]); }
+            auto need = [&](size_t n) -> bool { if (st.size() < n) { why = "stack underflow op " + std::to_string(op); return false; } return true; };
+            auto arg = [&](size_t k, size_t n) -> fx { return st[st.size() - n + k]; };
+            switch (op) {
+            case 13: { // hsbw
+                if (!need(2) || haveWidth) { if (haveWidth) { why = "double hsbw"; } return false; }
+                sbx = arg(0, 2); g.width = arg(1, 2); x = sbx; y = 0; haveWidth = true;
+                if (!inRange(sbx) || !inRange(g.width)) { why = "hsbw range"; return false; }
+                st.clear(); break; }
+            case 1207: why = "sbw"; return false;
+            case 1: if (!need(2) || !stem(true, arg(0, 2), arg(1, 2))) { return false; } st.clear(); break;
+            case 3: if (!need(2) || !stem(false, arg(0, 2), arg(1, 2))) { return false; } st.clear(); break;
+            case 1202: // hstem3
+                if (!need(6)) { return false; }
+                for (int k = 0; k < 3; ++k) { if (!stem(true, arg(2 * k, 6), arg(2 * k + 1, 6))) { return false; } }
+                st.clear(); break;
+            case 1201: // vstem3
+                if (!need(6)) { return false; }
+                for (int k = 0; k < 3; ++k) { if (!stem(false, arg(2 * k, 6), arg(2 * k + 1, 6))) { return false; } }
+                st.clear(); break;
+            case 1200: st.clear(); break;   // dotsection
+            case 21: if (!need(2) || !moveTo(arg(0, 2), arg(1, 2))) { return false; } st.clear(); break;
+            case 22: if (!need(1) || !moveTo(arg(0, 1), 0)) { return false; } st.clear(); break;
+            case 4: if (!need(1) || !moveTo(0, arg(0, 1))) { return false; } st.clear(); break;
+            case 5: if (!need(2) || !lineTo(arg(0, 2), arg(1, 2))) { return false; } st.clear(); break;
+            case 6: if (!need(1) || !lineTo(arg(0, 1), 0)) { return false; } st.clear(); break;
+            case 7: if (!need(1) || !lineTo(0, arg(0, 1))) { return false; } st.clear(); break;
+            case 8: if (!need(6) || !curveTo(arg(0, 6), arg(1, 6), arg(2, 6), arg(3, 6), arg(4, 6), arg(5, 6))) { return false; } st.clear(); break;
+            case 30: if (!need(4) || !curveTo(0, arg(0, 4), arg(1, 4), arg(2, 4), arg(3, 4), 0)) { return false; } st.clear(); break;
+            case 31: if (!need(4) || !curveTo(arg(0, 4), 0, arg(1, 4), arg(2, 4), 0, arg(3, 4))) { return false; } st.clear(); break;
+            case 9: st.clear(); break;   // closepath: implizit in Type2
+            case 14:
+                if (flex) { why = "endchar in flex"; return false; }
+                if (pendingMask) { g.hsets.pop_back(); g.vsets.pop_back(); pendingMask = false; }
+                ended = true; st.clear(); break;
+            case 1206: why = "seac"; return false;
+            case 1212: { // div
+                if (!need(2)) { return false; }
+                fx b = st.back(); st.pop_back(); fx a = st.back(); st.pop_back();
+                fx q;
+                if (!divFix(a, b, q)) { why = b == 0 ? "div0" : "div range"; return false; }
+                st.push_back(q); break; }
+            case 10: { // callsubr
+                if (!need(1)) { return false; }
+                fx idx = st.back(); st.pop_back();
+                if (idx % ONE || idx < 0 || idx / ONE > 65535) { why = "subr idx"; return false; }
+                auto it = font.subrs.find(static_cast<int>(idx / ONE));
+                if (it == font.subrs.end()) { why = "missing subr"; return false; }
+                if (!run(it->second)) { return false; }
+                break; }
+            case 11: --depth; return true;   // return
+            case 1216: { // callothersubr
+                if (!need(2)) { return false; }
+                fx othersubr = st.back(); st.pop_back();
+                fx nArgs = st.back(); st.pop_back();
+                // Bereiche vor dem int-Cast (Stackwerte bis 2^47).
+                if (othersubr % ONE || nArgs % ONE || nArgs < 0 || nArgs / ONE > 64
+                    || othersubr < 0 || othersubr / ONE > 65535) { why = "othersubr args"; return false; }
+                int os = static_cast<int>(othersubr / ONE), n = static_cast<int>(nArgs / ONE);
+                if (!need(static_cast<size_t>(n))) { return false; }
+                std::vector<fx> a(st.end() - n, st.end());
+                st.resize(st.size() - static_cast<size_t>(n));
+                ps.clear(); psPos = 0;
+                if (os == 1 && n == 0) {
+                    if (flex) { why = "nested flex"; return false; }
+                    flex = true; flexPts.clear();
+                } else if (os == 2 && n == 0) {
+                    if (!flex) { why = "flex point outside flex"; return false; }
+                    if (flexPts.size() >= 7) { why = "flex shape"; return false; }
+                    flexPts.emplace_back(x, y);
+                } else if (os == 0 && n == 3) {
+                    if (!flex || flexPts.size() != 7) { why = "flex shape"; return false; }
+                    flex = false;
+                    // Vom Punkt VOR dem Flex (x/y wurden nur gesammelt).
+                    fx sx = flexPts[0].first, sy = flexPts[0].second;
+                    (void)sx; (void)sy;
+                    // Startpunkt = Position vor dem ersten Flex-rmoveto; die
+                    // Segmente sind absolut, der Startpunkt ist der letzte
+                    // ausgegebene Punkt.
+                    if (!pathOp()) { return false; }
+                    // flexPts stammen aus moveTo im Flex-Modus (posOK geprüft).
+                    if (!emit({ 'C', { flexPts[1].first, flexPts[1].second, flexPts[2].first,
+                            flexPts[2].second, flexPts[3].first, flexPts[3].second }, 0 })
+                        || !emit({ 'C', { flexPts[4].first, flexPts[4].second, flexPts[5].first,
+                            flexPts[5].second, flexPts[6].first, flexPts[6].second }, 0 })) { return false; }
+                    x = flexPts[6].first; y = flexPts[6].second;
+                    ps.push_back(a[1]); ps.push_back(a[2]);
+                } else if (os == 3 && n == 1) {
+                    if (!haveWidth) { why = "replacement before hsbw"; return false; }
+                    if (pathStarted) {
+                        if (pendingMask) { g.hsets.back().clear(); g.vsets.back().clear(); }
+                        else { if (!newSet()) { return false; } pendingMask = true; }
+                    } else {
+                        // Vor dem ersten Pfad: der neue Satz ersetzt den alten.
+                        g.hsets.clear(); g.vsets.clear();
+                        if (!ensureSet()) { return false; }
+                    }
+                    ps.push_back(a[0]);
+                } else {
+                    why = "othersubr " + std::to_string(os); return false;
+                }
+                break; }
+            case 1217: { // pop
+                if (psPos >= ps.size()) { why = "pop without result"; return false; }
+                st.push_back(ps[psPos++]);
+                if (st.size() > 64) { why = "stack"; return false; }
+                break; }
+            case 1233: { // setcurrentpoint
+                if (!need(2)) { return false; }
+                if (arg(0, 2) != x || arg(1, 2) != y) { why = "setcurrentpoint mismatch"; return false; }
+                st.clear(); break; }
+            default:
+                why = "op " + std::to_string(op); return false;
+            }
+        }
+        --depth;
+        return true;
+    }
+};
+
+// ------------------------------------------------------- Type2-Encoder
+
+static bool putT2Num(std::string& o, fx v) {
+    if ((v & 0xFFFF) == 0) {
+        long long i = v >> 16;
+        if (i >= -107 && i <= 107) { o += static_cast<char>(i + 139); return true; }
+        if (i >= 108 && i <= 1131) { i -= 108; o += static_cast<char>((i >> 8) + 247); o += static_cast<char>(i & 0xFF); return true; }
+        if (i >= -1131 && i <= -108) { i = -i - 108; o += static_cast<char>((i >> 8) + 251); o += static_cast<char>(i & 0xFF); return true; }
+        if (i >= -32768 && i <= 32767) { o += static_cast<char>(28); o += static_cast<char>((i >> 8) & 0xFF); o += static_cast<char>(i & 0xFF); return true; }
+        return false;
+    }
+    if (v >= -(static_cast<fx>(1) << 31) && v < (static_cast<fx>(1) << 31)) {
+        uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(v));
+        o += static_cast<char>(255);
+        o += static_cast<char>((u >> 24) & 0xFF); o += static_cast<char>((u >> 16) & 0xFF);
+        o += static_cast<char>((u >> 8) & 0xFF); o += static_cast<char>(u & 0xFF);
+        return true;
+    }
+    return false;
+}
+
+struct Unions { std::vector<Stem> h, v; };
+
+static Unions unionsOf(Glyph const& g) {
+    Unions u;
+    for (auto const& s : g.hsets) { u.h.insert(u.h.end(), s.begin(), s.end()); }
+    for (auto const& s : g.vsets) { u.v.insert(u.v.end(), s.begin(), s.end()); }
+    std::sort(u.h.begin(), u.h.end()); u.h.erase(std::unique(u.h.begin(), u.h.end()), u.h.end());
+    std::sort(u.v.begin(), u.v.end()); u.v.erase(std::unique(u.v.begin(), u.v.end()), u.v.end());
+    return u;
+}
+
+static bool encodeGlyph(Glyph& g, fx defaultW, fx nominalW, std::string& why) {
+    std::string o;
+    bool widthPending = g.width != defaultW;
+    auto withWidth = [&]() -> bool {
+        if (widthPending) { widthPending = false; return putT2Num(o, g.width - nominalW); }
+        return true;
+    };
+    Unions u = unionsOf(g);
+    bool useMask = g.hsets.size() > 1 && !(u.h.empty() && u.v.empty());
+    if (u.h.size() + u.v.size() > 96) { why = "too many stems"; return false; }
+    auto emitStems = [&](std::vector<Stem> const& list, int op) -> bool {
+        size_t k = 0;
+        while (k < list.size()) {
+            size_t chunk = std::min<size_t>(22, list.size() - k);
+            if (!withWidth()) { return false; }
+            fx prev = 0;
+            for (size_t j = k; j < k + chunk; ++j) {
+                if (!putT2Num(o, list[j].pos - prev) || !putT2Num(o, list[j].width)) { return false; }
+                prev = list[j].pos + list[j].width;
+            }
+            // Folgeblöcke: relativ zur Kante des letzten Stems im Vorblock
+            // ist in Type2 nicht vorgesehen – jeder Operator beginnt bei 0.
+            o += static_cast<char>(op);
+            k += chunk;
+        }
+        return true;
+    };
+    // Mehrere hstem-Operatoren hintereinander würden in Type2 jeweils bei 0
+    // beginnen; das ist erlaubt, aber selten getestet – darum Grenze 22.
+    if (u.h.size() > 22 || u.v.size() > 22) { why = "stem chunking"; return false; }
+    if (!u.h.empty() && !emitStems(u.h, useMask ? 18 : 1)) { why = "stem num"; return false; }
+    if (!u.v.empty() && !emitStems(u.v, useMask ? 23 : 3)) { why = "stem num"; return false; }
+    size_t nStems = u.h.size() + u.v.size();
+    fx cx = 0, cy = 0;
+    // Laufende Ketten zusammenfassen: rlineto- und rrcurveto-Folgen.
+    std::string chain; int chainOp = 0; int chainCount = 0;
+    auto flush = [&]() {
+        if (chainOp) { o += chain; o += static_cast<char>(chainOp); }
+        chain.clear(); chainOp = 0; chainCount = 0;
+    };
+    for (auto const& s : g.segs) {
+        if (s.op == 'H') {
+            if (!useMask) { continue; }
+            flush();
+            if (!withWidth()) { return false; }
+            std::vector<unsigned char> bits((nStems + 7) / 8, 0);
+            auto setBit = [&](size_t idx) { bits[idx / 8] |= static_cast<unsigned char>(0x80 >> (idx % 8)); };
+            for (auto const& st : g.hsets[static_cast<size_t>(s.mask)]) {
+                size_t idx = static_cast<size_t>(std::lower_bound(u.h.begin(), u.h.end(), st) - u.h.begin());
+                setBit(idx);
+            }
+            for (auto const& st : g.vsets[static_cast<size_t>(s.mask)]) {
+                size_t idx = static_cast<size_t>(std::lower_bound(u.v.begin(), u.v.end(), st) - u.v.begin());
+                setBit(u.h.size() + idx);
+            }
+            o += static_cast<char>(19);
+            for (unsigned char b : bits) { o += static_cast<char>(b); }
+            continue;
+        }
+        if (s.op == 'M') {
+            flush();
+            if (!withWidth()) { return false; }
+            fx dx = s.v[0] - cx, dy = s.v[1] - cy;
+            bool ok;
+            if (dy == 0) { ok = putT2Num(o, dx); o += static_cast<char>(22); }
+            else if (dx == 0) { ok = putT2Num(o, dy); o += static_cast<char>(4); }
+            else { ok = putT2Num(o, dx) && putT2Num(o, dy); o += static_cast<char>(21); }
+            if (!ok) { why = "move num"; return false; }
+            cx = s.v[0]; cy = s.v[1];
+            continue;
+        }
+        if (s.op == 'L') {
+            fx dx = s.v[0] - cx, dy = s.v[1] - cy;
+            if (dx != 0 && dy != 0) {
+                if (chainOp != 5 || chainCount >= 24) { flush(); chainOp = 5; }
+                if (!putT2Num(chain, dx) || !putT2Num(chain, dy)) { why = "line num"; return false; }
+                ++chainCount;
+            } else {
+                flush();
+                bool ok;
+                if (dy == 0) { ok = putT2Num(o, dx); o += static_cast<char>(6); }
+                else { ok = putT2Num(o, dy); o += static_cast<char>(7); }
+                if (!ok) { why = "line num"; return false; }
+            }
+            cx = s.v[0]; cy = s.v[1];
+            continue;
+        }
+        if (s.op == 'C') {
+            fx d[6] = { s.v[0] - cx, s.v[1] - cy, s.v[2] - s.v[0], s.v[3] - s.v[1], s.v[4] - s.v[2], s.v[5] - s.v[3] };
+            if (d[1] == 0 && d[4] == 0) {          // hvcurveto: dx1 dx2 dy2 dy3
+                flush();
+                if (!putT2Num(o, d[0]) || !putT2Num(o, d[2]) || !putT2Num(o, d[3]) || !putT2Num(o, d[5])) { why = "curve num"; return false; }
+                o += static_cast<char>(31);
+            } else if (d[0] == 0 && d[5] == 0) {   // vhcurveto: dy1 dx2 dy2 dx3
+                flush();
+                if (!putT2Num(o, d[1]) || !putT2Num(o, d[2]) || !putT2Num(o, d[3]) || !putT2Num(o, d[4])) { why = "curve num"; return false; }
+                o += static_cast<char>(30);
+            } else {
+                if (chainOp != 8 || chainCount >= 8) { flush(); chainOp = 8; }
+                for (fx v : d) { if (!putT2Num(chain, v)) { why = "curve num"; return false; } }
+                ++chainCount;
+            }
+            cx = s.v[4]; cy = s.v[5];
+            continue;
+        }
+    }
+    flush();
+    if (!withWidth()) { return false; }
+    o += static_cast<char>(14);
+    g.t2 = o;
+    return true;
+}
+
+// ------------------------------------------------------- CFF-Schreiber
+
+static void putCard16(std::string& o, unsigned v) { o += static_cast<char>((v >> 8) & 0xFF); o += static_cast<char>(v & 0xFF); }
+
+static std::string makeIndex(std::vector<std::string> const& items) {
+    std::string o;
+    putCard16(o, static_cast<unsigned>(items.size()));
+    if (items.empty()) { return o; }
+    size_t total = 1;
+    for (auto const& it : items) { total += it.size(); }
+    int offSize = total < 0x100 ? 1 : total < 0x10000 ? 2 : total < 0x1000000 ? 3 : 4;
+    o += static_cast<char>(offSize);
+    size_t off = 1;
+    auto putOff = [&](size_t v) { for (int k = offSize - 1; k >= 0; --k) { o += static_cast<char>((v >> (8 * k)) & 0xFF); } };
+    putOff(off);
+    for (auto const& it : items) { off += it.size(); putOff(off); }
+    for (auto const& it : items) { o += it; }
+    return o;
+}
+
+/// DICT-Ganzzahl. false (statt still auf int32 abzuschneiden), wenn v nicht
+/// in int32 passt – z. B. BlueValues-Deltas aus 9-stelligen Tokens.
+static bool dictInt(std::string& o, long long v) {
+    if (v < INT32_MIN || v > INT32_MAX) { return false; }
+    if (v >= -107 && v <= 107) { o += static_cast<char>(v + 139); }
+    else if (v >= 108 && v <= 1131) { v -= 108; o += static_cast<char>((v >> 8) + 247); o += static_cast<char>(v & 0xFF); }
+    else if (v >= -1131 && v <= -108) { v = -v - 108; o += static_cast<char>((v >> 8) + 251); o += static_cast<char>(v & 0xFF); }
+    else if (v >= -32768 && v <= 32767) { o += static_cast<char>(28); o += static_cast<char>((v >> 8) & 0xFF); o += static_cast<char>(v & 0xFF); }
+    else { o += static_cast<char>(29); uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(v));
+        for (int k = 3; k >= 0; --k) { o += static_cast<char>((u >> (8 * k)) & 0xFF); } }
+    return true;
+}
+static void dictInt5(std::string& o, long long v) {
+    o += static_cast<char>(29); uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(v));
+    for (int k = 3; k >= 0; --k) { o += static_cast<char>((u >> (8 * k)) & 0xFF); }
+}
+
+static bool isIntToken(std::string const& s, long long& v) {
+    if (s.empty()) { return false; }
+    size_t i = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+    if (i >= s.size() || s.size() - i > 9) { return false; }
+    for (size_t k = i; k < s.size(); ++k) { if (s[k] < '0' || s[k] > '9') { return false; } }
+    v = std::stoll(s);
+    return true;
+}
+
+// Reelle Zahl exakt aus dem Dezimaltext (Nibble-Kodierung, CFF 1.0 §4).
+static bool dictNumToken(std::string& o, std::string const& s) {
+    long long iv;
+    if (isIntToken(s, iv)) { return dictInt(o, iv); }
+    std::vector<int> nib;
+    size_t i = 0;
+    if (i < s.size() && (s[i] == '+')) { ++i; }
+    if (i < s.size() && s[i] == '-') { nib.push_back(0xe); ++i; }
+    bool any = false;
+    for (; i < s.size(); ++i) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') { nib.push_back(c - '0'); any = true; }
+        else if (c == '.') { nib.push_back(0xa); }
+        else if (c == 'e' || c == 'E') {
+            if (i + 1 < s.size() && s[i + 1] == '-') { nib.push_back(0xc); ++i; }
+            else { if (i + 1 < s.size() && s[i + 1] == '+') { ++i; } nib.push_back(0xb); }
+        } else { return false; }
+    }
+    if (!any) { return false; }
+    nib.push_back(0xf);
+    if (nib.size() % 2) { nib.push_back(0xf); }
+    o += static_cast<char>(30);
+    for (size_t k = 0; k < nib.size(); k += 2) { o += static_cast<char>((nib[k] << 4) | nib[k + 1]); }
+    return true;
+}
+static void dictOp(std::string& o, int op) {
+    if (op >= 1200) { o += static_cast<char>(12); o += static_cast<char>(op - 1200); }
+    else { o += static_cast<char>(op); }
+}
+
+struct Strings {
+    std::map<std::string, int> std_;
+    std::vector<std::string> custom;
+    std::map<std::string, int> customIdx;
+    Strings() { for (int i = 0; i < 391; ++i) { std_[t1cffStandardStrings[i]] = i; } }
+    int sid(std::string const& s) {
+        auto it = std_.find(s);
+        if (it != std_.end()) { return it->second; }
+        auto jt = customIdx.find(s);
+        if (jt != customIdx.end()) { return jt->second; }
+        int id = 391 + static_cast<int>(custom.size());
+        custom.push_back(s); customIdx[s] = id;
+        return id;
+    }
+};
+
+static bool approxEq(std::string const& tok, double v) {
+    char* e = nullptr; double d = std::strtod(tok.c_str(), &e);
+    return e && *e == 0 && d == v;
+}
+
+struct Built {
+    std::string cff;
+    std::vector<int> order;     // GID → Index in glyphs
+};
+
+/// Wörtlicher Text des PostScript-Operators (12 21): "/k v def" je Eintrag.
+static std::string psDefsText(Font const& f) {
+    std::string t;
+    for (auto const& kv : f.psDefs) {
+        if (!t.empty()) { t += ' '; }
+        t += "/" + kv.first + " " + kv.second + " def";
+    }
+    return t;
+}
+
+static bool buildCFF(Font const& f, std::vector<Glyph>& glyphs, Built& out, Limits const& lim,
+                     bool& exhausted, std::string& why) {
+    // GID-Reihenfolge: .notdef, kodierte Glyphen nach kleinstem Code, Rest.
+    std::map<std::string, int> byName;
+    for (size_t i = 0; i < glyphs.size(); ++i) { byName[glyphs[i].name] = static_cast<int>(i); }
+    std::vector<int> order;
+    std::vector<char> used(glyphs.size(), 0);
+    order.push_back(byName[".notdef"]); used[static_cast<size_t>(order[0])] = 1;
+    std::vector<std::pair<int, int>> codeGlyph;      // (code, glyph) – Primärcodes
+    std::vector<std::pair<int, int>> supplements;    // (code, glyph)
+    if (!f.standardEncoding) {
+        // Code 0 nie als Primärcode: Format-0-Leser wie fontTools werten
+        // ihn als „unkodiert"; als Supplement lesen ihn alle (CMSY: minus).
+        for (int c = 0; c < 256; ++c) {
+            std::string const& n = f.encoding[static_cast<size_t>(c)];
+            if (n.empty()) { continue; }
+            auto it = byName.find(n);
+            if (it == byName.end() || n == ".notdef") { continue; }
+            if (c == 0) { supplements.emplace_back(c, it->second); continue; }
+            if (!used[static_cast<size_t>(it->second)]) {
+                used[static_cast<size_t>(it->second)] = 1;
+                order.push_back(it->second);
+                codeGlyph.emplace_back(c, it->second);
+            } else {
+                supplements.emplace_back(c, it->second);
+            }
+        }
+        if (codeGlyph.size() > 255) { why = "encoding > 255"; return false; }
+    }
+    for (size_t i = 0; i < glyphs.size(); ++i) { if (!used[i]) { order.push_back(static_cast<int>(i)); } }
+    if (order.size() > 65535) { why = "too many glyphs"; return false; }
+
+    // Breiten: default = häufigste, nominal = default.
+    std::map<fx, int> freq;
+    for (auto const& g : glyphs) { ++freq[g.width]; }
+    fx defaultW = 0; int best = -1;
+    for (auto const& kv : freq) { if (kv.second > best) { best = kv.second; defaultW = kv.first; } }
+    if (defaultW % ONE) { defaultW = 0; }
+    fx nominalW = defaultW;
+    for (auto& g : glyphs) { if (!encodeGlyph(g, defaultW, nominalW, why)) { return false; } }
+
+    Strings strings;
+    // Top DICT (ohne Offsets) – Strings zuerst, damit SIDs feststehen.
+    std::string topHead;
+    static char const* const infoKeys[] = { "version", "Notice", "FullName", "FamilyName", "Weight" };
+    for (int k = 0; k < 5; ++k) {
+        auto it = f.info.find(infoKeys[k]);
+        if (it != f.info.end()) { dictInt(topHead, strings.sid(it->second)); dictOp(topHead, k); }
+    }
+    {
+        auto it = f.info.find("Copyright");
+        if (it != f.info.end()) { dictInt(topHead, strings.sid(it->second)); dictOp(topHead, 1200); }
+    }
+    if (f.isFixedPitch == 1) { dictInt(topHead, 1); dictOp(topHead, 1201); }
+    if (f.uniqueID >= 0) { if (!dictInt(topHead, f.uniqueID)) { why = "UniqueID"; return false; } dictOp(topHead, 13); }
+    if (!f.xuid.empty()) {
+        for (long long v : f.xuid) { if (!dictInt(topHead, v)) { why = "XUID"; return false; } }
+        dictOp(topHead, 14);
+    }
+    // FSType und weitere Metadaten ohne CFF-Operator: PostScript (12 21).
+    std::string psText = psDefsText(f);
+    if (!psText.empty()) { dictInt(topHead, strings.sid(psText)); dictOp(topHead, 1221); }
+    {
+        auto it = f.infoNum.find("ItalicAngle");
+        if (it != f.infoNum.end() && !approxEq(it->second, 0)) { if (!dictNumToken(topHead, it->second)) { why = "ItalicAngle"; return false; } dictOp(topHead, 1202); }
+        it = f.infoNum.find("UnderlinePosition");
+        if (it != f.infoNum.end() && !approxEq(it->second, -100)) { if (!dictNumToken(topHead, it->second)) { why = "UnderlinePosition"; return false; } dictOp(topHead, 1203); }
+        it = f.infoNum.find("UnderlineThickness");
+        if (it != f.infoNum.end() && !approxEq(it->second, 50)) { if (!dictNumToken(topHead, it->second)) { why = "UnderlineThickness"; return false; } dictOp(topHead, 1204); }
+    }
+    if (!f.fontMatrix.empty()) {
+        static double const def[6] = { 0.001, 0, 0, 0.001, 0, 0 };
+        bool isDefault = true;
+        for (int k = 0; k < 6; ++k) { if (!approxEq(f.fontMatrix[static_cast<size_t>(k)], def[k])) { isDefault = false; } }
+        if (!isDefault) {
+            for (auto const& tkn : f.fontMatrix) { if (!dictNumToken(topHead, tkn)) { why = "FontMatrix num"; return false; } }
+            dictOp(topHead, 1207);
+        }
+    }
+    {
+        bool allZero = true;
+        for (auto const& tkn : f.fontBBox) { if (!approxEq(tkn, 0)) { allZero = false; } }
+        if (!allZero) {
+            for (auto const& tkn : f.fontBBox) { if (!dictNumToken(topHead, tkn)) { why = "FontBBox num"; return false; } }
+            dictOp(topHead, 5);
+        }
+    }
+
+    // charset (Format 0)
+    std::string charset;
+    charset += static_cast<char>(0);
+    for (size_t k = 1; k < order.size(); ++k) {
+        putCard16(charset, static_cast<unsigned>(strings.sid(glyphs[static_cast<size_t>(order[k])].name)));
+    }
+    // Encoding
+    std::string encoding;
+    if (!f.standardEncoding) {
+        std::map<int, int> gidOf;
+        for (size_t k = 0; k < order.size(); ++k) { gidOf[order[k]] = static_cast<int>(k); }
+        encoding += static_cast<char>(supplements.empty() ? 0 : 0x80);
+        encoding += static_cast<char>(codeGlyph.size());
+        for (size_t k = 0; k < codeGlyph.size(); ++k) {
+            if (gidOf[codeGlyph[k].second] != static_cast<int>(k) + 1) { why = "encoding order"; return false; }
+            encoding += static_cast<char>(codeGlyph[k].first);
+        }
+        if (!supplements.empty()) {
+            if (supplements.size() > 255) { why = "supplements"; return false; }
+            encoding += static_cast<char>(supplements.size());
+            for (auto const& sp : supplements) {
+                encoding += static_cast<char>(sp.first);
+                putCard16(encoding, static_cast<unsigned>(strings.sid(glyphs[static_cast<size_t>(sp.second)].name)));
+            }
+        }
+    }
+    // Private DICT
+    std::string priv;
+    static char const* const deltaKeys[] = { "BlueValues", "OtherBlues", "FamilyBlues", "FamilyOtherBlues" };
+    static int const deltaOps[] = { 6, 7, 8, 9 };
+    auto putDelta = [&](std::vector<std::string> const& vals, int op) -> bool {
+        if (vals.empty()) { return true; }
+        long long prev = 0;
+        for (auto const& tkn : vals) {
+            long long v; if (!isIntToken(tkn, v)) { return false; }
+            if (!dictInt(priv, v - prev)) { return false; }
+            prev = v;
+        }
+        dictOp(priv, op);
+        return true;
+    };
+    for (int k = 0; k < 4; ++k) {
+        auto it = f.privArrays.find(deltaKeys[k]);
+        if (it != f.privArrays.end() && !putDelta(it->second, deltaOps[k])) { why = "blue values"; return false; }
+    }
+    {
+        auto it = f.privNums.find("BlueScale");
+        if (it != f.privNums.end() && !approxEq(it->second, 0.039625)) { if (!dictNumToken(priv, it->second)) { why = "BlueScale"; return false; } dictOp(priv, 1209); }
+        it = f.privNums.find("BlueShift");
+        if (it != f.privNums.end() && !approxEq(it->second, 7)) { if (!dictNumToken(priv, it->second)) { why = "BlueShift"; return false; } dictOp(priv, 1210); }
+        it = f.privNums.find("BlueFuzz");
+        if (it != f.privNums.end() && !approxEq(it->second, 1)) { if (!dictNumToken(priv, it->second)) { why = "BlueFuzz"; return false; } dictOp(priv, 1211); }
+    }
+    {
+        auto it = f.privArrays.find("StdHW");
+        if (it != f.privArrays.end() && it->second.size() > 1) { why = "StdHW size"; return false; }
+        if (it != f.privArrays.end() && !it->second.empty()) { if (!dictNumToken(priv, it->second[0])) { why = "StdHW"; return false; } dictOp(priv, 10); }
+        it = f.privArrays.find("StdVW");
+        if (it != f.privArrays.end() && it->second.size() > 1) { why = "StdVW size"; return false; }
+        if (it != f.privArrays.end() && !it->second.empty()) { if (!dictNumToken(priv, it->second[0])) { why = "StdVW"; return false; } dictOp(priv, 11); }
+        it = f.privArrays.find("StemSnapH");
+        if (it != f.privArrays.end() && !putDelta(it->second, 1212)) { why = "StemSnapH"; return false; }
+        it = f.privArrays.find("StemSnapV");
+        if (it != f.privArrays.end() && !putDelta(it->second, 1213)) { why = "StemSnapV"; return false; }
+    }
+    if (f.forceBold == 1) { dictInt(priv, 1); dictOp(priv, 1214); }
+    {
+        auto it = f.privNums.find("LanguageGroup");
+        if (it != f.privNums.end() && !approxEq(it->second, 0)) { if (!dictNumToken(priv, it->second)) { why = "LanguageGroup"; return false; } dictOp(priv, 1217); }
+        it = f.privNums.find("ExpansionFactor");
+        if (it != f.privNums.end() && !approxEq(it->second, 0.06)) { if (!dictNumToken(priv, it->second)) { why = "ExpansionFactor"; return false; } dictOp(priv, 1218); }
+    }
+    if (defaultW != 0) { if (!dictInt(priv, defaultW / ONE)) { why = "defaultWidthX"; return false; } dictOp(priv, 20); }
+    if (nominalW != 0) { if (!dictInt(priv, nominalW / ONE)) { why = "nominalWidthX"; return false; } dictOp(priv, 21); }
+
+    std::vector<std::string> charstrings;
+    for (int gi : order) { charstrings.push_back(glyphs[static_cast<size_t>(gi)].t2); }
+
+    // SIDs sind Card16: mehr Strings würden in charset/Supplements still abgeschnitten.
+    if (391 + strings.custom.size() > 65535) { why = "too many strings"; return false; }
+    std::string header = std::string("\x01\x00\x04\x04", 4);
+    std::string nameIndex = makeIndex({ f.fontName });
+    std::string stringIndex = makeIndex(strings.custom);
+    std::string gsubrIndex = makeIndex({});
+    std::string csIndex = makeIndex(charstrings);
+
+    // Top DICT mit festen 5-Byte-Offsets: Größe steht vorab fest.
+    auto topWith = [&](long long charsetOff, long long encOff, long long csOff, long long privOff) {
+        std::string t = topHead;
+        dictInt5(t, charsetOff); dictOp(t, 15);
+        if (!f.standardEncoding) { dictInt5(t, encOff); dictOp(t, 16); }
+        dictInt5(t, csOff); dictOp(t, 17);
+        dictInt5(t, static_cast<long long>(priv.size())); dictInt5(t, privOff); dictOp(t, 18);
+        return t;
+    };
+    std::string topProbe = makeIndex({ topWith(0, 0, 0, 0) });
+    size_t base = header.size() + nameIndex.size() + topProbe.size() + stringIndex.size() + gsubrIndex.size();
+    size_t encOff = base;
+    size_t charsetOff = encOff + encoding.size();
+    size_t csOff = charsetOff + charset.size();
+    size_t privOff = csOff + csIndex.size();
+    std::string topIndex = makeIndex({ topWith(static_cast<long long>(charsetOff), static_cast<long long>(encOff),
+                                               static_cast<long long>(csOff), static_cast<long long>(privOff)) });
+    if (topIndex.size() != topProbe.size()) { why = "top size"; return false; }
+    size_t total = header.size() + nameIndex.size() + topIndex.size() + stringIndex.size() + gsubrIndex.size()
+        + encoding.size() + charset.size() + csIndex.size() + priv.size();
+    if (total > lim.cffBytes) { why = "budget: cff bytes"; exhausted = true; return false; }
+    out.cff = header + nameIndex + topIndex + stringIndex + gsubrIndex + encoding + charset + csIndex + priv;
+    out.order = order;
+    return true;
+}
+
+// ------------------------------------------------------- Rücklesen + Vergleich
+
+struct Reader {
+    std::string const& d;
+    std::string& why;
+    Reader(std::string const& data, std::string& w) : d(data), why(w) {}
+    bool card(size_t p, int n, size_t& v) {
+        if (p + static_cast<size_t>(n) > d.size()) { why = "read oob"; return false; }
+        v = 0; for (int k = 0; k < n; ++k) { v = (v << 8) | static_cast<unsigned char>(d[p + static_cast<size_t>(k)]); }
+        return true;
+    }
+    bool index(size_t p, std::vector<std::string>& items, size_t& endPos) {
+        size_t count; if (!card(p, 2, count)) { return false; }
+        if (count == 0) { endPos = p + 2; return true; }
+        size_t offSize; if (!card(p + 2, 1, offSize) || offSize < 1 || offSize > 4) { why = "offSize"; return false; }
+        size_t offBase = p + 3, dataBase = offBase + (count + 1) * offSize - 1;
+        size_t prev; if (!card(offBase, static_cast<int>(offSize), prev) || prev != 1) { why = "first off"; return false; }
+        for (size_t k = 1; k <= count; ++k) {
+            size_t cur; if (!card(offBase + k * offSize, static_cast<int>(offSize), cur) || cur < prev) { why = "off order"; return false; }
+            if (dataBase + cur > d.size()) { why = "index oob"; return false; }
+            items.push_back(d.substr(dataBase + prev, cur - prev));
+            prev = cur;
+        }
+        endPos = dataBase + prev;
+        return true;
+    }
+};
+
+// DICT parsen: op → Operanden (als double; Offsets sind ganzzahlig).
+static bool parseDict(std::string const& s, std::map<int, std::vector<double>>& out, std::string& why) {
+    std::vector<double> ops;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char b = static_cast<unsigned char>(s[i++]);
+        if (b <= 21) {
+            int op = b;
+            if (b == 12) { if (i >= s.size()) { why = "dict esc"; return false; } op = 1200 + static_cast<unsigned char>(s[i++]); }
+            out[op] = ops; ops.clear(); continue;
+        }
+        if (b == 28) { if (i + 2 > s.size()) { return false; } ops.push_back(static_cast<int16_t>((static_cast<unsigned char>(s[i]) << 8) | static_cast<unsigned char>(s[i + 1]))); i += 2; continue; }
+        if (b == 29) { if (i + 4 > s.size()) { return false; }
+            uint32_t u = (static_cast<uint32_t>(static_cast<unsigned char>(s[i])) << 24) | (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 1])) << 16)
+                | (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 2])) << 8) | static_cast<unsigned char>(s[i + 3]);
+            ops.push_back(static_cast<int32_t>(u)); i += 4; continue; }
+        if (b == 30) {
+            std::string txt;
+            bool done = false;
+            while (i < s.size() && !done) {
+                unsigned char byte = static_cast<unsigned char>(s[i++]);
+                for (int h = 0; h < 2 && !done; ++h) {
+                    int nb = h == 0 ? byte >> 4 : byte & 0xF;
+                    if (nb <= 9) { txt += static_cast<char>('0' + nb); }
+                    else if (nb == 0xa) { txt += '.'; } else if (nb == 0xb) { txt += 'E'; }
+                    else if (nb == 0xc) { txt += "E-"; } else if (nb == 0xe) { txt += '-'; }
+                    else if (nb == 0xf) { done = true; } else { why = "real nibble"; return false; }
+                }
+            }
+            ops.push_back(std::strtod(txt.c_str(), nullptr)); continue;
+        }
+        if (b >= 32 && b <= 246) { ops.push_back(static_cast<int>(b) - 139); continue; }
+        if (b >= 247 && b <= 250) { if (i >= s.size()) { return false; } ops.push_back((static_cast<int>(b) - 247) * 256 + static_cast<unsigned char>(s[i++]) + 108); continue; }
+        if (b >= 251 && b <= 254) { if (i >= s.size()) { return false; } ops.push_back(-(static_cast<int>(b) - 251) * 256 - static_cast<unsigned char>(s[i++]) - 108); continue; }
+        why = "dict byte"; return false;
+    }
+    return true;
+}
+
+// Unabhängiger Type2-Interpreter für die verwendete Operatormenge.
+// Überlauf: jeder Operand ≤ 2^47 (int16·2^16 bzw. int32), Akkumulation über
+// höchstens Limits::units Segmente (≤ 2^21 in der Voreinstellung) bleibt < 2^63.
+static bool decodeT2(std::string const& cs, fx defaultW, fx nominalW, Glyph& g, Budget& budget, std::string& why) {
+    std::vector<fx> st;
+    fx x = 0, y = 0;
+    bool widthDone = false;
+    size_t nh = 0, nv = 0;
+    std::vector<Stem> hs, vs;
+    bool sawMask = false;
+    g.width = defaultW;
+    auto takeWidth = [&](size_t expectEvenOrN, bool evenRule) {
+        if (widthDone) { return; }
+        widthDone = true;
+        bool extra = evenRule ? (st.size() % 2 == 1) : (st.size() > expectEvenOrN);
+        if (extra) { g.width = nominalW + st.front(); st.erase(st.begin()); }
+    };
+    size_t i = 0;
+    while (i < cs.size()) {
+        if (!budget.step(1, why)) { return false; }
+        if (st.size() > 48) { why = "t2 stack"; return false; }
+        if (g.segs.size() > budget.lim.units) { why = "budget: units"; budget.exhausted = true; return false; }
+        unsigned char b = static_cast<unsigned char>(cs[i++]);
+        if (b == 28) { if (i + 2 > cs.size()) { why = "t2 num"; return false; }
+            st.push_back(static_cast<fx>(static_cast<int16_t>((static_cast<unsigned char>(cs[i]) << 8) | static_cast<unsigned char>(cs[i + 1]))) * ONE); i += 2; continue; }
+        if (b == 255) { if (i + 4 > cs.size()) { why = "t2 fixed"; return false; }
+            uint32_t u = (static_cast<uint32_t>(static_cast<unsigned char>(cs[i])) << 24) | (static_cast<uint32_t>(static_cast<unsigned char>(cs[i + 1])) << 16)
+                | (static_cast<uint32_t>(static_cast<unsigned char>(cs[i + 2])) << 8) | static_cast<unsigned char>(cs[i + 3]);
+            st.push_back(static_cast<int32_t>(u)); i += 4; continue; }
+        if (b >= 32 && b <= 246) { st.push_back(static_cast<fx>(static_cast<int>(b) - 139) * ONE); continue; }
+        if (b >= 247 && b <= 250) { if (i >= cs.size()) { return false; } st.push_back(static_cast<fx>((static_cast<int>(b) - 247) * 256 + static_cast<unsigned char>(cs[i++]) + 108) * ONE); continue; }
+        if (b >= 251 && b <= 254) { if (i >= cs.size()) { return false; } st.push_back(static_cast<fx>(-(static_cast<int>(b) - 251) * 256 - static_cast<unsigned char>(cs[i++]) - 108) * ONE); continue; }
+        switch (b) {
+        case 1: case 18: case 3: case 23: {
+            takeWidth(0, true);
+            if (st.size() % 2) { why = "stem args"; return false; }
+            fx prev = 0;
+            for (size_t k = 0; k < st.size(); k += 2) {
+                Stem s{ prev + st[k], st[k + 1] };
+                prev = s.pos + s.width;
+                if (b == 1 || b == 18) { hs.push_back(s); } else { vs.push_back(s); }
+            }
+            st.clear();
+            nh = hs.size(); nv = vs.size();
+            break; }
+        case 19: {
+            // implizite vstemhm-Argumente
+            if (!st.empty()) {
+                takeWidth(0, true);
+                fx prev = 0;
+                for (size_t k = 0; k + 1 < st.size(); k += 2) { Stem s{ prev + st[k], st[k + 1] }; prev = s.pos + s.width; vs.push_back(s); }
+                st.clear(); nv = vs.size();
+            } else { takeWidth(0, true); }
+            size_t nbytes = (nh + nv + 7) / 8;
+            if (i + nbytes > cs.size()) { why = "mask oob"; return false; }
+            std::vector<Stem> hset, vset;
+            for (size_t k = 0; k < nh + nv; ++k) {
+                bool on = (static_cast<unsigned char>(cs[i + k / 8]) & (0x80 >> (k % 8))) != 0;
+                if (on) { if (k < nh) { hset.push_back(hs[k]); } else { vset.push_back(vs[k - nh]); } }
+            }
+            i += nbytes;
+            g.hsets.push_back(hset); g.vsets.push_back(vset);
+            g.segs.push_back({ 'H', {0,0,0,0,0,0}, static_cast<int>(g.hsets.size()) - 1 });
+            sawMask = true;
+            break; }
+        case 21: takeWidth(2, false); if (st.size() != 2) { why = "rmoveto"; return false; }
+            x += st[0]; y += st[1]; g.segs.push_back({ 'M', {x, y, 0,0,0,0}, 0 }); st.clear(); break;
+        case 22: takeWidth(1, false); if (st.size() != 1) { why = "hmoveto"; return false; }
+            x += st[0]; g.segs.push_back({ 'M', {x, y, 0,0,0,0}, 0 }); st.clear(); break;
+        case 4: takeWidth(1, false); if (st.size() != 1) { why = "vmoveto"; return false; }
+            y += st[0]; g.segs.push_back({ 'M', {x, y, 0,0,0,0}, 0 }); st.clear(); break;
+        case 5: if (st.empty() || st.size() % 2) { why = "rlineto"; return false; }
+            for (size_t k = 0; k < st.size(); k += 2) { x += st[k]; y += st[k + 1]; g.segs.push_back({ 'L', {x, y, 0,0,0,0}, 0 }); }
+            st.clear(); break;
+        case 6: case 7: {
+            if (st.empty()) { why = "hvlineto"; return false; }
+            bool horiz = b == 6;
+            for (fx v : st) { if (horiz) { x += v; } else { y += v; } g.segs.push_back({ 'L', {x, y, 0,0,0,0}, 0 }); horiz = !horiz; }
+            st.clear(); break; }
+        case 8: if (st.empty() || st.size() % 6) { why = "rrcurveto"; return false; }
+            for (size_t k = 0; k < st.size(); k += 6) {
+                fx x1 = x + st[k], y1 = y + st[k + 1], x2 = x1 + st[k + 2], y2 = y1 + st[k + 3], x3 = x2 + st[k + 4], y3 = y2 + st[k + 5];
+                g.segs.push_back({ 'C', {x1, y1, x2, y2, x3, y3}, 0 }); x = x3; y = y3;
+            }
+            st.clear(); break;
+        case 30: case 31: {
+            if (st.size() != 4) { why = "hv/vhcurveto form"; return false; }
+            fx x1, y1, x2, y2, x3, y3;
+            if (b == 31) { x1 = x + st[0]; y1 = y; x2 = x1 + st[1]; y2 = y1 + st[2]; x3 = x2; y3 = y2 + st[3]; }
+            else { x1 = x; y1 = y + st[0]; x2 = x1 + st[1]; y2 = y1 + st[2]; x3 = x2 + st[3]; y3 = y2; }
+            g.segs.push_back({ 'C', {x1, y1, x2, y2, x3, y3}, 0 }); x = x3; y = y3;
+            st.clear(); break; }
+        case 14:
+            takeWidth(0, false);
+            if (!st.empty()) { why = "endchar args"; return false; }
+            if (!sawMask) {
+                if (!hs.empty() || !vs.empty()) { g.hsets.push_back(hs); g.vsets.push_back(vs); }
+            }
+            if (i != cs.size()) { why = "data after endchar"; return false; }
+            return true;
+        default:
+            why = "t2 op " + std::to_string(b); return false;
+        }
+    }
+    why = "no endchar";
+    return false;
+}
+
+static void normalizeSets(Glyph& g) {
+    for (auto& s : g.hsets) { std::sort(s.begin(), s.end()); s.erase(std::unique(s.begin(), s.end()), s.end()); }
+    for (auto& s : g.vsets) { std::sort(s.begin(), s.end()); s.erase(std::unique(s.begin(), s.end()), s.end()); }
+}
+
+static bool sameGlyph(Glyph a, Glyph b, std::string& why) {
+    if (a.width != b.width) { why = "width " + a.name; return false; }
+    normalizeSets(a); normalizeSets(b);
+    // Ein einzelner Satz ohne Replacement: Masken-Marker sind nur Form.
+    auto hasMarker = [](Glyph const& g) { for (auto const& s : g.segs) { if (s.op == 'H') { return true; } } return false; };
+    Unions ua0 = unionsOf(a);
+    bool aMask = a.hsets.size() > 1 && !(ua0.h.empty() && ua0.v.empty());
+    bool bMask = hasMarker(b);
+    if (aMask != bMask) { why = "mask use " + a.name; return false; }
+    if (!aMask) {
+        Unions ua = unionsOf(a), ub = unionsOf(b);
+        if (!(ua.h == ub.h) || !(ua.v == ub.v)) { why = "stems " + a.name; return false; }
+        auto strip = [](std::vector<Seg>& v) { v.erase(std::remove_if(v.begin(), v.end(), [](Seg const& s) { return s.op == 'H'; }), v.end()); };
+        strip(a.segs); strip(b.segs);
+    } else {
+        if (a.hsets.size() != b.hsets.size()) { why = "set count " + a.name; return false; }
+        for (size_t k = 0; k < a.hsets.size(); ++k) {
+            if (!(a.hsets[k] == b.hsets[k]) || !(a.vsets[k] == b.vsets[k])) { why = "set " + a.name; return false; }
+        }
+    }
+    if (a.segs.size() != b.segs.size()) { why = "seg count " + a.name; return false; }
+    for (size_t k = 0; k < a.segs.size(); ++k) {
+        Seg const& p = a.segs[k]; Seg const& q = b.segs[k];
+        if (p.op != q.op) { why = "seg op " + a.name; return false; }
+        if (p.op == 'H') { if (p.mask != q.mask) { why = "mask idx " + a.name; return false; } continue; }
+        int n = p.op == 'C' ? 6 : 2;
+        for (int j = 0; j < n; ++j) { if (p.v[j] != q.v[j]) { why = "coord " + a.name; return false; } }
+    }
+    return true;
+}
+
+static bool checkDicts(Font const& f, std::map<int, std::vector<double>> const& top,
+                       std::map<int, std::vector<double>> const& pd,
+                       std::vector<std::string> const& strs, std::string& why) {
+    typedef std::map<int, std::vector<double>> Dict;
+    auto num = [](std::string const& t) { return std::strtod(t.c_str(), nullptr); };
+    auto nums = [&](std::vector<std::string> const& v) { std::vector<double> o; for (auto const& t : v) { o.push_back(num(t)); } return o; };
+    // want leer = Quelle hat den Wert nicht; def = CFF-Standardwert (Operator darf fehlen).
+    auto expect = [&](Dict const& d, int op, std::vector<double> const& want, std::vector<double> const& def) -> bool {
+        auto it = d.find(op);
+        if (it == d.end()) {
+            if (want.empty() || want == def) { return true; }
+            why = "missing op " + std::to_string(op); return false;
+        }
+        if (it->second != want) { why = "value op " + std::to_string(op); return false; }
+        return true;
+    };
+    auto expectDelta = [&](Dict const& d, int op, char const* key) -> bool {
+        auto src = f.privArrays.find(key);
+        auto it = d.find(op);
+        if (src == f.privArrays.end() || src->second.empty()) {
+            if (it != d.end()) { why = std::string("unexpected ") + key; return false; }
+            return true;
+        }
+        if (it == d.end() || it->second.size() != src->second.size()) { why = std::string("delta ") + key; return false; }
+        double acc = 0;
+        for (size_t k = 0; k < it->second.size(); ++k) {
+            acc += it->second[k];
+            if (acc != num(src->second[k])) { why = std::string("delta ") + key; return false; }
+        }
+        return true;
+    };
+    auto expectSid = [&](int op, std::string const* want) -> bool {
+        auto it = top.find(op);
+        if (!want) { if (it != top.end()) { why = "unexpected string op " + std::to_string(op); return false; } return true; }
+        if (it == top.end() || it->second.size() != 1) { why = "missing string op " + std::to_string(op); return false; }
+        double sv = it->second[0];
+        if (!(sv >= 0 && sv < 65536) || sv != std::floor(sv)) { why = "sid"; return false; }
+        size_t sid = static_cast<size_t>(sv);
+        std::string got;
+        if (sid < 391) { got = t1cffStandardStrings[sid]; }
+        else if (sid - 391 < strs.size()) { got = strs[sid - 391]; }
+        else { why = "sid oob"; return false; }
+        if (got != *want) { why = "string op " + std::to_string(op); return false; }
+        return true;
+    };
+    static int const topAllowed[] = { 0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 17, 18, 1200, 1201, 1202, 1203, 1204, 1207, 1221 };
+    static int const privAllowed[] = { 6, 7, 8, 9, 10, 11, 20, 21, 1209, 1210, 1211, 1212, 1213, 1214, 1217, 1218 };
+    for (auto const& kv : top) {
+        if (std::find(std::begin(topAllowed), std::end(topAllowed), kv.first) == std::end(topAllowed)) { why = "top op " + std::to_string(kv.first); return false; }
+    }
+    for (auto const& kv : pd) {
+        if (std::find(std::begin(privAllowed), std::end(privAllowed), kv.first) == std::end(privAllowed)) { why = "private op " + std::to_string(kv.first); return false; }
+    }
+    static char const* const infoKeys[] = { "version", "Notice", "FullName", "FamilyName", "Weight" };
+    for (int k = 0; k < 5; ++k) {
+        auto it = f.info.find(infoKeys[k]);
+        if (!expectSid(k, it == f.info.end() ? nullptr : &it->second)) { return false; }
+    }
+    { auto it = f.info.find("Copyright"); if (!expectSid(1200, it == f.info.end() ? nullptr : &it->second)) { return false; } }
+    { std::string ps = psDefsText(f); if (!expectSid(1221, ps.empty() ? nullptr : &ps)) { return false; } }
+    if (!expect(top, 1201, f.isFixedPitch == 1 ? std::vector<double>{ 1 } : std::vector<double>{}, { 0 })) { return false; }
+    auto infoNum = [&](char const* key) { auto it = f.infoNum.find(key); return it == f.infoNum.end() ? std::vector<double>{} : std::vector<double>{ num(it->second) }; };
+    if (!expect(top, 1202, infoNum("ItalicAngle"), { 0 })) { return false; }
+    if (!expect(top, 1203, infoNum("UnderlinePosition"), { -100 })) { return false; }
+    if (!expect(top, 1204, infoNum("UnderlineThickness"), { 50 })) { return false; }
+    if (!expect(top, 1207, nums(f.fontMatrix), { 0.001, 0, 0, 0.001, 0, 0 })) { return false; }
+    if (!expect(top, 5, nums(f.fontBBox), { 0, 0, 0, 0 })) { return false; }
+    if (!expect(top, 13, f.uniqueID >= 0 ? std::vector<double>{ static_cast<double>(f.uniqueID) } : std::vector<double>{}, {})) { return false; }
+    { std::vector<double> xs; for (long long v : f.xuid) { xs.push_back(static_cast<double>(v)); } if (!expect(top, 14, xs, {})) { return false; } }
+    if (!expectDelta(pd, 6, "BlueValues") || !expectDelta(pd, 7, "OtherBlues") || !expectDelta(pd, 8, "FamilyBlues")
+        || !expectDelta(pd, 9, "FamilyOtherBlues") || !expectDelta(pd, 1212, "StemSnapH") || !expectDelta(pd, 1213, "StemSnapV")) { return false; }
+    auto privNum = [&](char const* key) { auto it = f.privNums.find(key); return it == f.privNums.end() ? std::vector<double>{} : std::vector<double>{ num(it->second) }; };
+    auto privFirst = [&](char const* key) { auto it = f.privArrays.find(key); return it == f.privArrays.end() || it->second.empty() ? std::vector<double>{} : std::vector<double>{ num(it->second[0]) }; };
+    if (!expect(pd, 1209, privNum("BlueScale"), { 0.039625 })) { return false; }
+    if (!expect(pd, 1210, privNum("BlueShift"), { 7 })) { return false; }
+    if (!expect(pd, 1211, privNum("BlueFuzz"), { 1 })) { return false; }
+    if (!expect(pd, 10, privFirst("StdHW"), {})) { return false; }
+    if (!expect(pd, 11, privFirst("StdVW"), {})) { return false; }
+    if (!expect(pd, 1214, f.forceBold == 1 ? std::vector<double>{ 1 } : std::vector<double>{}, { 0 })) { return false; }
+    if (!expect(pd, 1217, privNum("LanguageGroup"), { 0 })) { return false; }
+    if (!expect(pd, 1218, privNum("ExpansionFactor"), { 0.06 })) { return false; }
+    return true;
+}
+
+static bool verify(Font const& f, std::vector<Glyph> const& glyphs, std::string const& cff,
+                   Budget& budget, std::string& why) {
+    Reader r(cff, why);
+    if (cff.size() < 4 || cff[0] != 1) { why = "header"; return false; }
+    size_t p = static_cast<unsigned char>(cff[2]);
+    std::vector<std::string> names, tops, strs, gsubrs, css;
+    if (!r.index(p, names, p) || !r.index(p, tops, p) || !r.index(p, strs, p) || !r.index(p, gsubrs, p)) { return false; }
+    if (names.size() != 1 || names[0] != f.fontName || tops.size() != 1 || !gsubrs.empty()) { why = "indexes"; return false; }
+    std::map<int, std::vector<double>> top;
+    if (!parseDict(tops[0], top, why)) { return false; }
+    if (!top.count(17) || !top.count(15) || !top.count(18) || top[18].size() != 2) { why = "top keys"; return false; }
+    if (top.count(1206) && top[1206].size() == 1 && top[1206][0] != 2) { why = "charstring type"; return false; }
+    auto sidName = [&](size_t sid, std::string& out) -> bool {
+        if (sid < 391) { out = t1cffStandardStrings[sid]; return true; }
+        if (sid - 391 >= strs.size()) { why = "sid oob"; return false; }
+        out = strs[sid - 391]; return true;
+    };
+    // Offsets aus doubles nur nach Bereichsprüfung casten (negativ/NaN → UB).
+    auto offOf = [&](double v, size_t& out) -> bool {
+        if (!(v >= 0 && v <= static_cast<double>(cff.size())) || v != std::floor(v)) { why = "offset"; return false; }
+        out = static_cast<size_t>(v); return true;
+    };
+    size_t csEnd, csOff, cp;
+    if (!offOf(top[17][0], csOff) || !offOf(top[15][0], cp)) { return false; }
+    if (!r.index(csOff, css, csEnd)) { return false; }
+    size_t nGlyphs = css.size();
+    if (nGlyphs != glyphs.size()) { why = "glyph count"; return false; }
+    std::vector<std::string> gidName(nGlyphs);
+    gidName[0] = ".notdef";
+    size_t fmt; if (!r.card(cp, 1, fmt) || fmt != 0) { why = "charset fmt"; return false; }
+    for (size_t k = 1; k < nGlyphs; ++k) {
+        size_t sid; if (!r.card(cp + 1 + 2 * (k - 1), 2, sid) || !sidName(sid, gidName[k])) { return false; }
+    }
+    std::map<int, std::string> codeName;   // CFF-Kodierung
+    if (top.count(16) && top[16].size() == 1 && top[16][0] != 0) {
+        size_t ep; if (!offOf(top[16][0], ep)) { return false; }
+        size_t efmt, n; if (!r.card(ep, 1, efmt) || !r.card(ep + 1, 1, n)) { return false; }
+        if ((efmt & 0x7F) != 0) { why = "enc fmt"; return false; }
+        for (size_t k = 0; k < n; ++k) {
+            size_t code; if (!r.card(ep + 2 + k, 1, code)) { return false; }
+            if (k + 1 >= nGlyphs || code == 0) { why = "enc gid/code0"; return false; }
+            codeName[static_cast<int>(code)] = gidName[k + 1];
+        }
+        if (efmt & 0x80) {
+            size_t sp = ep + 2 + n, ns; if (!r.card(sp, 1, ns)) { return false; }
+            for (size_t k = 0; k < ns; ++k) {
+                size_t code, sid; std::string nm;
+                if (!r.card(sp + 1 + 3 * k, 1, code) || !r.card(sp + 2 + 3 * k, 2, sid) || !sidName(sid, nm)) { return false; }
+                codeName[static_cast<int>(code)] = nm;
+            }
+        }
+    } else {
+        if (top.count(16) && !(top[16].size() == 1 && top[16][0] == 0)) { why = "enc form"; return false; }
+        for (int c = 0; c < 256; ++c) { if (*t1cffStandardEncoding[c] && std::string(t1cffStandardEncoding[c]) != ".notdef") { codeName[c] = t1cffStandardEncoding[c]; } }
+    }
+    std::set<std::string> present(gidName.begin(), gidName.end());
+    if (present.size() != nGlyphs) { why = "duplicate names"; return false; }
+    // Erwartete Kodierung aus Type1 (nur vorhandene Glyphen zählen).
+    for (int c = 0; c < 256; ++c) {
+        std::string want = f.standardEncoding ? std::string(t1cffStandardEncoding[c]) : f.encoding[static_cast<size_t>(c)];
+        if (want == ".notdef") { want.clear(); }
+        if (!want.empty() && !present.count(want)) { want.clear(); }
+        std::string got;
+        auto it = codeName.find(c);
+        if (it != codeName.end() && present.count(it->second)) { got = it->second; }
+        if (got == ".notdef") { got.clear(); }
+        if (want != got) { why = "encoding code " + std::to_string(c); return false; }
+    }
+    // Private
+    size_t privSize, privOff;
+    if (!offOf(top[18][0], privSize) || !offOf(top[18][1], privOff)) { return false; }
+    if (privOff + privSize > cff.size()) { why = "private oob"; return false; }
+    std::map<int, std::vector<double>> pd;
+    if (!parseDict(cff.substr(privOff, privSize), pd, why)) { return false; }
+    if (pd.count(19)) { why = "unexpected subrs"; return false; }
+    if (pd.count(20) && pd[20].size() != 1) { why = "defaultWidthX"; return false; }
+    if (pd.count(21) && pd[21].size() != 1) { why = "nominalWidthX"; return false; }
+    // Top-/Private-DICT gegen die Type1-Quelle: jeder geschriebene Wert muss
+    // zurückgelesen dem Quelltoken entsprechen, kein unerwarteter Operator.
+    if (!checkDicts(f, top, pd, strs, why)) { why = "dict: " + why; return false; }
+    // Werte stammen aus dictInt (int32-geprüft) – Cast und · ONE sind sicher.
+    fx defaultW = pd.count(20) ? static_cast<fx>(pd[20][0]) * ONE : 0;
+    fx nominalW = pd.count(21) ? static_cast<fx>(pd[21][0]) * ONE : 0;
+    std::map<std::string, Glyph const*> want;
+    for (auto const& g : glyphs) { want[g.name] = &g; }
+    for (size_t k = 0; k < nGlyphs; ++k) {
+        auto it = want.find(gidName[k]);
+        if (it == want.end()) { why = "unknown glyph " + gidName[k]; return false; }
+        Glyph got; got.name = gidName[k];
+        if (!decodeT2(css[k], defaultW, nominalW, got, budget, why)) { why += " in " + gidName[k]; return false; }
+        if (!sameGlyph(*it->second, got, why)) { return false; }
+    }
+    return true;
+}
+
+// ------------------------------------------------------- Einstieg
+
+/// program = DEKODIERTE /FontFile-Bytes; len1/len2 aus dem Stream-Dict
+/// (≤ 0 = unbekannt). true + cffOut nur, wenn alles verifiziert ist.
+static bool convert(std::string const& program, long long len1, long long len2,
+                    Limits const& lim, bool& budgetExhausted,
+                    std::string& cffOut, std::string& why) {
+    budgetExhausted = false;
+    if (program.size() > lim.decodedBytes) { budgetExhausted = true; why = "budget: decoded bytes"; return false; }
+    Budget budget(lim);
+    std::string prog = program;
+    // PFB-Segmente (0x80 0x01 …) zusammensetzen.
+    if (prog.size() > 6 && static_cast<unsigned char>(prog[0]) == 0x80 && prog[1] == 1) {
+        std::string ascii, bin; size_t p = 0;
+        while (p + 2 <= prog.size() && static_cast<unsigned char>(prog[p]) == 0x80) {
+            int type = prog[p + 1];
+            if (type == 3) { break; }
+            if (p + 6 > prog.size()) { why = "pfb"; return false; }
+            size_t n = static_cast<unsigned char>(prog[p + 2]) | (static_cast<size_t>(static_cast<unsigned char>(prog[p + 3])) << 8)
+                | (static_cast<size_t>(static_cast<unsigned char>(prog[p + 4])) << 16) | (static_cast<size_t>(static_cast<unsigned char>(prog[p + 5])) << 24);
+            if (p + 6 + n > prog.size()) { why = "pfb len"; return false; }
+            if (type == 1 && bin.empty()) { ascii += prog.substr(p + 6, n); }
+            else if (type == 2) { bin += prog.substr(p + 6, n); }
+            p += 6 + n;
+        }
+        len1 = static_cast<long long>(ascii.size()); len2 = static_cast<long long>(bin.size());
+        prog = ascii + bin;
+    }
+    size_t eex = prog.find("eexec");
+    if (eex == std::string::npos || eex > 1 << 20) { why = "no eexec"; return false; }
+    size_t binStart = eex + 5;
+    while (binStart < prog.size() && (prog[binStart] == ' ' || prog[binStart] == '\r' || prog[binStart] == '\n' || prog[binStart] == '\t')) { ++binStart; }
+    if (len1 > 0 && static_cast<size_t>(len1) > eex + 5 && static_cast<size_t>(len1) <= prog.size()) {
+        bool ws = true;
+        for (size_t k = eex + 5; k < static_cast<size_t>(len1); ++k) {
+            char c = prog[k]; if (!(c == ' ' || c == '\r' || c == '\n' || c == '\t')) { ws = false; break; }
+        }
+        if (ws) { binStart = static_cast<size_t>(len1); }
+    }
+    size_t binEnd = prog.size();
+    if (len2 > 0 && binStart + static_cast<size_t>(len2) <= prog.size()) { binEnd = binStart + static_cast<size_t>(len2); }
+    if (binEnd <= binStart + 4) { why = "short binary"; return false; }
+    Font f;
+    if (!parseCleartext(prog, eex, f, why)) { return false; }
+    // Hex-eexec?
+    std::string binary;
+    if (isHexDigit(static_cast<unsigned char>(prog[binStart])) && isHexDigit(static_cast<unsigned char>(prog[binStart + 1]))
+        && isHexDigit(static_cast<unsigned char>(prog[binStart + 2])) && isHexDigit(static_cast<unsigned char>(prog[binStart + 3]))) {
+        std::string hex;
+        for (size_t k = binStart; k < binEnd; ++k) {
+            unsigned char c = static_cast<unsigned char>(prog[k]);
+            if (isHexDigit(c)) { hex += static_cast<char>(c); }
+            else if (!isWs(c)) { break; }
+        }
+        for (size_t k = 0; k + 1 < hex.size(); k += 2) { binary += static_cast<char>(std::stoi(hex.substr(k, 2), nullptr, 16)); }
+    } else {
+        binary = prog.substr(binStart, binEnd - binStart);
+    }
+    std::string priv = decrypt(binary, 0, binary.size(), 55665, 4);
+    if (priv.empty()) { why = "decrypt"; return false; }
+    if (!parsePrivate(priv, f, why)) { return false; }
+    std::vector<Glyph> glyphs;
+    glyphs.reserve(f.charStrings.size());
+    for (auto const& cs : f.charStrings) {
+        Glyph g; g.name = cs.first;
+        T1Interp in(f, g, why, budget);
+        if (!in.run(cs.second)) { budgetExhausted = budget.exhausted; why += " in /" + cs.first; return false; }
+        if (!in.ended) { why = "no endchar in /" + cs.first; return false; }
+        if (!in.haveWidth) { why = "no hsbw in /" + cs.first; return false; }
+        glyphs.push_back(std::move(g));
+    }
+    Built built;
+    bool cffTooBig = false;
+    if (!buildCFF(f, glyphs, built, lim, cffTooBig, why)) { budgetExhausted = cffTooBig; return false; }
+    if (!verify(f, glyphs, built.cff, budget, why)) { budgetExhausted = budget.exhausted; why = "verify: " + why; return false; }
+#ifdef PDFCORE_T1CFF_TRACE
+    std::fprintf(stderr, "t1cff-usage decoded=%zu steps=%llu units=%llu cff=%zu glyphs=%zu\n", program.size(),
+                 static_cast<unsigned long long>(budget.steps), static_cast<unsigned long long>(budget.units),
+                 built.cff.size(), glyphs.size());
+#endif
+    cffOut = built.cff;
+    return true;
+}
+
+} // namespace t1cff
+
+/// Dekodiertes /FontFile-Programm mit HARTER Obergrenze während des Lesens:
+/// Pl_Limit bricht die Filterkette ab, sobald mehr als `limit` Bytes
+/// anfallen – es wird nie mehr als limit (+ ein Pipeline-Block) gepuffert.
+/// Nur vollständig auflösbare Inhaltsfilter (wie font6_content_stream_bytes).
+/// Rückgabe: 1 = ok, 0 = nicht lesbar, -1 = Grenze überschritten.
+namespace {
+/// Wie Pl_Limit, merkt sich aber die Überschreitung: qpdf kann die Ausnahme
+/// in pipeStreamData abfangen und nur false melden.
+class Pl_T1cffLimit final : public Pipeline {
+    size_t seen_ = 0;
+    size_t limit_;
+public:
+    bool tripped = false;
+    Pl_T1cffLimit(char const* id, Pipeline* next, size_t limit) : Pipeline(id, next), limit_(limit) {}
+    void write(unsigned char const* data, size_t len) override {
+        if (tripped || len > limit_ - seen_) { tripped = true; throw std::length_error("t1cff decode limit"); }
+        seen_ += len;
+        getNext()->write(data, len);
+    }
+    void finish() override { if (!tripped) { getNext()->finish(); } }
+};
+} // namespace
+
+static int t1cff_program_bytes(QPDFObjectHandle stream, size_t limit, std::string& out)
+{
+    QPDFObjectHandle filter = stream.getDict().getKey("/Filter");
+    std::vector<std::string> names;
+    if (filter.isName()) {
+        names.push_back(filter.getName());
+    } else if (filter.isArray()) {
+        for (auto const& item : filter.getArrayAsVector()) {
+            if (!item.isName()) { return 0; }
+            names.push_back(item.getName());
+        }
+    } else if (!filter.isNull()) {
+        return 0;
+    }
+    for (auto const& name : names) {
+        if (!(name == "/FlateDecode" || name == "/LZWDecode" || name == "/ASCIIHexDecode"
+              || name == "/ASCII85Decode" || name == "/RunLengthDecode")) {
+            return 0;
+        }
+    }
+    try {
+        Pl_Buffer collector("t1cff");
+        Pl_T1cffLimit limiter("t1cff-decode-limit", &collector, limit);
+        bool piped = false;
+        try {
+            piped = stream.pipeStreamData(&limiter, nullptr, 0, qpdf_dl_all,
+                                          /*suppress_warnings=*/true, false);
+        } catch (...) {
+            if (limiter.tripped) { return -1; }
+            throw;
+        }
+        if (limiter.tripped) { return -1; }
+        if (!piped) { return 0; }
+        std::shared_ptr<Buffer> b(collector.getBuffer());
+        if (!b) { return 0; }
+        out.assign(reinterpret_cast<char const*>(b->getBuffer()), b->getSize());
+        return 1;
+    } catch (std::length_error const&) {
+        return -1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+/// Type1 → CFF (Type1C) für alle eingebetteten /FontFile-Programme.
+/// Je Font-Stream: dekodieren (16-MiB-Grenze beim Lesen), konvertieren +
+/// Selbstprüfung (t1cff::convert, kumulatives Arbeits-/Ausgabebudget je
+/// Font), Flate Level 9; nur bei echtem Gewinn (Never-Grow gegen die rohen
+/// Bytes) wird der Stream ersetzt und JEDER Deskriptor, der ihn als
+/// /FontFile trägt, auf /FontFile3 umgehängt. Fonts, deren Font-Dict nicht
+/// /Type1 ist, Dokumente unter PDF 1.2, jede Verweigerung des Konverters,
+/// jede Budgetüberschreitung und jede Ausnahme bleiben unverändert (je Font
+/// isoliert – der Pass läuft mit dem nächsten Font weiter).
+int pdfcore_convert_type1_fonts_limited(pdfcore_document_t *doc,
+                                        pdfcore_type1_cff_limits const *limits,
+                                        int *fontsConverted,
+                                        int *fontsCandidates,
+                                        int *fontsSkippedLimit,
+                                        long long *bytesSavedEstimate)
+{
+    PDFCORE_GUARD_BEGIN
+    if (!doc) { return -1; }
+    if (fontsConverted) { *fontsConverted = 0; }
+    if (fontsCandidates) { *fontsCandidates = 0; }
+    if (fontsSkippedLimit) { *fontsSkippedLimit = 0; }
+    if (bytesSavedEstimate) { *bytesSavedEstimate = 0; }
+    // Aufrufer-Grenzen dürfen nur SENKEN (> 0 und kleiner als der Standard).
+    t1cff::Limits lim = t1cff::kDefaultLimits;
+    if (limits) {
+        if (limits->max_decoded_bytes > 0 && static_cast<unsigned long long>(limits->max_decoded_bytes) < lim.decodedBytes) {
+            lim.decodedBytes = static_cast<size_t>(limits->max_decoded_bytes);
+        }
+        if (limits->max_interpreter_steps > 0 && static_cast<unsigned long long>(limits->max_interpreter_steps) < lim.steps) {
+            lim.steps = static_cast<uint64_t>(limits->max_interpreter_steps);
+        }
+        if (limits->max_outline_units > 0 && static_cast<unsigned long long>(limits->max_outline_units) < lim.units) {
+            lim.units = static_cast<uint64_t>(limits->max_outline_units);
+        }
+        if (limits->max_cff_bytes > 0 && static_cast<unsigned long long>(limits->max_cff_bytes) < lim.cffBytes) {
+            lim.cffBytes = static_cast<size_t>(limits->max_cff_bytes);
+        }
+    }
+    try {
+        {
+            std::string v = doc->qpdf.getPDFVersion();
+            int major = 0, minor = 0;
+            if (std::sscanf(v.c_str(), "%d.%d", &major, &minor) != 2
+                || major < 1 || (major == 1 && minor < 2)) {
+                return 0;
+            }
+        }
+        // Deskriptoren (indirekt ODER direkt im Font-Dict) je FontFile-Stream.
+        std::map<QPDFObjGen, std::vector<QPDFObjectHandle>> descriptorsOf;
+        std::map<QPDFObjGen, QPDFObjectHandle> streamOf;
+        std::set<QPDFObjGen> blocked;   // Stream hängt an Nicht-Type1-Font
+        auto consider = [&](QPDFObjectHandle desc, QPDFObjectHandle font) {
+            if (!desc.isDictionary()) { return; }
+            QPDFObjectHandle ff = desc.getKey("/FontFile");
+            if (!ff.isStream() || !ff.isIndirect()) { return; }
+            QPDFObjGen og = ff.getObjGen();
+            if (desc.hasKey("/FontFile2") || desc.hasKey("/FontFile3")) { blocked.insert(og); }
+            if (font.isDictionary()) {
+                QPDFObjectHandle sub = font.getKey("/Subtype");
+                if (!(sub.isName() && sub.getName() == "/Type1")) { blocked.insert(og); }
+            }
+            auto& list = descriptorsOf[og];
+            for (auto const& d : list) {
+                if (d.isIndirect() && desc.isIndirect() && d.getObjGen() == desc.getObjGen()) { return; }
+            }
+            list.push_back(desc);
+            streamOf[og] = ff;
+        };
+        for (auto& obj : doc->qpdf.getAllObjects()) {
+            if (!obj.isDictionary()) { continue; }
+            QPDFObjectHandle type = obj.getKey("/Type");
+            if (type.isName() && type.getName() == "/FontDescriptor") {
+                consider(obj, QPDFObjectHandle::newNull());
+            }
+            QPDFObjectHandle fd = obj.getKey("/FontDescriptor");
+            if (fd.isDictionary()) { consider(fd, obj); }
+        }
+        int converted = 0, candidates = 0, skippedLimit = 0;
+        long long saved = 0;
+        for (auto const& entry : streamOf) {
+            if (blocked.count(entry.first)) { continue; }
+            ++candidates;
+            // Jede Ausnahme (bad_alloc, qpdf-Fehler, …) betrifft nur diesen
+            // Font: er bleibt Type1, der Pass läuft weiter.
+            try {
+                QPDFObjectHandle stream = entry.second;
+                QPDFObjectHandle dict = stream.getDict();
+                std::string program;
+                int rd = t1cff_program_bytes(stream, lim.decodedBytes, program);
+                if (rd < 0) { ++skippedLimit; continue; }
+                if (rd == 0 || program.empty()) { continue; }
+                auto lengthOf = [&](char const* key) -> long long {
+                    QPDFObjectHandle v = dict.getKey(key);
+                    return v.isInteger() ? v.getIntValue() : 0;
+                };
+                std::string cff, why;
+                bool overBudget = false;
+                bool ok = t1cff::convert(program, lengthOf("/Length1"), lengthOf("/Length2"),
+                                         lim, overBudget, cff, why);
+#ifdef PDFCORE_T1CFF_TRACE
+                std::fprintf(stderr, "t1cff %d %d: %s%s\n", entry.first.getObj(), entry.first.getGen(),
+                             ok ? "ok" : "skip ", ok ? "" : why.c_str());
+#endif
+                if (!ok) {
+                    if (overBudget) { ++skippedLimit; }
+                    continue;
+                }
+                uLong bound = compressBound(static_cast<uLong>(cff.size()));
+                std::string packed;
+                packed.resize(static_cast<size_t>(bound));
+                uLong destLen = bound;
+                if (compress2(reinterpret_cast<Bytef*>(&packed[0]), &destLen,
+                              reinterpret_cast<Bytef const*>(cff.data()),
+                              static_cast<uLong>(cff.size()), Z_BEST_COMPRESSION) != Z_OK) {
+                    continue;
+                }
+                packed.resize(static_cast<size_t>(destLen));
+                std::shared_ptr<Buffer> rawBuf = stream.getRawStreamData();
+                long long before = rawBuf ? static_cast<long long>(rawBuf->getSize()) : 0;
+                long long after = static_cast<long long>(packed.size());
+                if (after >= before) { continue; }
+                stream.replaceStreamData(packed, QPDFObjectHandle::newName("/FlateDecode"),
+                                         QPDFObjectHandle::newNull());
+                dict.removeKey("/Length1");
+                dict.removeKey("/Length2");
+                dict.removeKey("/Length3");
+                dict.replaceKey("/Subtype", QPDFObjectHandle::newName("/Type1C"));
+                for (auto& desc : descriptorsOf[entry.first]) {
+                    desc.removeKey("/FontFile");
+                    desc.replaceKey("/FontFile3", stream);
+                }
+                saved += before - after;
+                ++converted;
+            } catch (...) {
+                continue;
+            }
+        }
+        if (fontsConverted) { *fontsConverted = converted; }
+        if (fontsCandidates) { *fontsCandidates = candidates; }
+        if (fontsSkippedLimit) { *fontsSkippedLimit = skippedLimit; }
+        if (bytesSavedEstimate) { *bytesSavedEstimate = saved; }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+    PDFCORE_GUARD_END(-1)
+}
+
+int pdfcore_convert_type1_fonts(pdfcore_document_t *doc,
+                                int *fontsConverted,
+                                int *fontsCandidates,
+                                long long *bytesSavedEstimate)
+{
+    return pdfcore_convert_type1_fonts_limited(doc, nullptr, fontsConverted, fontsCandidates,
+                                               nullptr, bytesSavedEstimate);
 }

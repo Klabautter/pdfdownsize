@@ -59,6 +59,11 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
     private let lock = NSLock()
     private var payloads: [String: CandidatePayload] = [:]
     private var cancelled = false
+    /// Mutations-Epoche: steigt bei JEDER Änderung der Payload-Tabelle
+    /// (`store`, `cancel`). Das Erzeugungs-Memo merkt sich die Epoche beim
+    /// Festhalten; jede spätere Änderung – auch ein gleich großes Über-
+    /// schreiben desselben Schlüssels – verwirft den Treffer in O(1).
+    private var epoch: UInt64 = 0
 
     /// V2-Maps-Perf – Session-Scope-Cache dekodierter Quellraster: Dekodiere
     /// EINMAL je (Ressource, Ebene), verwende das Pixelraster für alle
@@ -66,6 +71,11 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
     /// Stores (eine compress()-Operation inkl. Re-Plans); Budget mit
     /// LRU-Verdrängung, RAII über cancel()/deinit (siehe PixelDecodeCache).
     let pixelCache: PixelDecodeCache
+
+    /// Zielgrößen-Wiederholung (2026-12-05): Gedächtnis der Kandidaten-
+    /// erzeugung des Planners für DIESE Operation. Lebenszeit, Scope und
+    /// Aufräumen wie `pixelCache` – nie über Dateien oder Operationen hinweg.
+    let generationMemo = CandidateGenerationMemo()
 
     private(set) var ramBytes = 0
     private(set) var fileBytes = 0
@@ -100,7 +110,8 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
                candidate: CandidateID,
                kind: CandidateKind) -> CandidatePayload {
         lock.lock(); defer { lock.unlock() }
-        let key = "\(resource.objectNumber)-\(resource.generation)-\(candidate.rawValue)"
+        epoch &+= 1
+        let key = Self.key(candidate: candidate, resource: resource)
         if let existing = payloads[key] {
             releaseBytes(existing)
             removeFile(of: existing)
@@ -163,8 +174,43 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
 
     func payload(for candidate: CandidateID, resource: PDFObjectID) -> CandidatePayload? {
         lock.lock(); defer { lock.unlock() }
-        let key = "\(resource.objectNumber)-\(resource.generation)-\(candidate.rawValue)"
-        return payloads[key]
+        return payloads[Self.key(candidate: candidate, resource: resource)]
+    }
+
+    /// Aktuelle Mutations-Epoche; `nil` nach `cancel` (dann wird nichts
+    /// mehr festgehalten).
+    func currentEpoch() -> UInt64? {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled ? nil : epoch
+    }
+
+    /// Ob die Payloads seit `recordedEpoch` unverändert sind: kein `cancel`,
+    /// keine Mutation (gleiche Epoche), jeder Schlüssel noch mit derselben
+    /// Ablage belegt und jede Spill-Datei noch vorhanden in erwarteter Größe
+    /// (externes Löschen/Kürzen erkennt die Epoche nicht). Nimmt AUSSCHLIESS-
+    /// LICH den Store-Lock – nie verschachtelt mit dem Memo-Lock.
+    func isUnchanged(since recordedEpoch: UInt64,
+                     payloads expected: [(candidate: CandidateID, resource: PDFObjectID,
+                                          payload: CandidatePayload)]) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !cancelled, epoch == recordedEpoch else { return false }
+        for item in expected {
+            guard let current = payloads[Self.key(candidate: item.candidate,
+                                                  resource: item.resource)] else { return false }
+            switch (current, item.payload) {
+            case (.memory(let x), .memory(let y)):
+                guard x.count == y.count else { return false }
+            case (.file(let x, let xBytes), .file(let y, let yBytes)):
+                guard x == y, xBytes == yBytes,
+                      let size = (try? FileManager.default.attributesOfItem(atPath: x.path))?[.size]
+                        as? NSNumber, size.intValue == xBytes else { return false }
+            case (.regenerable(let x), .regenerable(let y)):
+                guard x == y else { return false }
+            default:
+                return false
+            }
+        }
+        return true
     }
 
     /// Lädt die Bytes einer Payload; `nil` für regenerierbare Kandidaten.
@@ -183,22 +229,30 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
     /// Entfernt ALLE Payloads (Dateien sofort, RAM-Verweise geleert). Nach
     /// `cancel` liefert `store` nur noch regenerierbare Rezepte.
     func cancel() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         cancelled = true
+        epoch &+= 1
         for payload in payloads.values { removeFile(of: payload) }
         payloads.removeAll()
         ramBytes = 0
         fileBytes = 0
-        pixelCache.removeAll()
         try? FileManager.default.removeItem(at: directory)
+        lock.unlock()
+        // Bewusst NACH dem Freigeben des Store-Locks: Memo und Pixel-Cache
+        // haben eigene Locks, verschachtelte Locks in entgegengesetzter
+        // Reihenfolge wären ein Deadlock-Risiko. Die Epoche ist bereits
+        // erhöht, ein bis hierher noch gehaltener Memo-Stand trifft nicht mehr.
+        pixelCache.removeAll()
+        generationMemo.removeAll()
     }
 
     private func cleanupLockedState() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         for payload in payloads.values { removeFile(of: payload) }
         payloads.removeAll()
-        pixelCache.removeAll()
         try? FileManager.default.removeItem(at: directory)
+        lock.unlock()
+        pixelCache.removeAll()
     }
 
     private func releaseBytes(_ payload: CandidatePayload) {
@@ -216,6 +270,10 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
     }
 
     // MARK: Schlüssel
+
+    private static func key(candidate: CandidateID, resource: PDFObjectID) -> String {
+        "\(resource.objectNumber)-\(resource.generation)-\(candidate.rawValue)"
+    }
 
     /// Dateinamen-safe, deterministisch aus dem Schlüssel abgeleitet.
     private static func fileName(for key: String) -> String {

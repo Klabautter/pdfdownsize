@@ -13,7 +13,7 @@ QPDF="$(dirname "$0")/../Vendor/qpdf/qpdf"
 
 echo "file,original_bytes,optimized_bytes,saving_pct,check_ok" > "$OUTPUT"
 
-for f in $(find "$CORPUS" -name "*.pdf" | sort); do
+while IFS= read -r -d '' f; do
     name=$(basename "$f")
     orig=$(wc -c < "$f" | tr -d ' ')
 
@@ -30,7 +30,7 @@ for f in $(find "$CORPUS" -name "*.pdf" | sort); do
         echo "$name,$orig,0,0,FAIL" >> "$OUTPUT"
     fi
     rm -f "$tmp"
-done
+done < <(find "$CORPUS" -type f -iname "*.pdf" -print0 | LC_ALL=C sort -z)
 
 echo "Ergebnisse in $OUTPUT:"
 column -t -s',' "$OUTPUT"

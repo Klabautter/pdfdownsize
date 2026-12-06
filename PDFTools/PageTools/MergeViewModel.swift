@@ -394,7 +394,10 @@ final class MergeViewModel: ObservableObject {
         guard !isProcessing else { return }
         let pdfs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
         let images = urls.filter { ImageImporter.isSupported($0) }
-        guard !pdfs.isEmpty || !images.isEmpty else { return }
+        guard !pdfs.isEmpty || !images.isEmpty else {
+            if !urls.isEmpty { errorMessage = DocumentProbe.unsupportedFilesMessage(for: urls) }
+            return
+        }
         errorMessage = nil
 
         Task { @MainActor in

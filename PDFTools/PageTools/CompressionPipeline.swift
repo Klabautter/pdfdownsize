@@ -89,8 +89,13 @@ enum CompressionPipeline {
                     stageTimer: StageTimer? = nil,
                     isolation: CompressionIsolation? = nil,
                     overrides: DecisionOverrides = DecisionOverrides(),
-                    store: CandidateStore? = nil) throws -> Outcome {
+                    store: CandidateStore? = nil,
+                    generationReuse: CandidateGenerationMemo.Mode? = nil) throws -> Outcome {
         return try autoreleasepool {
+            // Zielgrößen-Wiederholung: Quell-Identität VOR dem Öffnen – nur
+            // mit Store (sonst gibt es nichts wiederzuverwenden).
+            let reuseRequest = store == nil ? nil
+                : CandidateGenerationMemo.Request(mode: generationReuse, inputURL: inputURL)
             let document = try StageTimer.run(stageTimer, .openDocumentMs) {
                 try PDFCoreDocument(path: inputURL.path)
             }
@@ -154,7 +159,8 @@ enum CompressionPipeline {
                 mrcOnDemand: mrcOnDemand,
                 fonts: fonts,
                 pageAnalyses: analyses,
-                workProgress: ledger)
+                workProgress: ledger,
+                generationReuse: reuseRequest)
 
             let execution = try CompressionExecutor.execute(
                 plan: planned.plan,

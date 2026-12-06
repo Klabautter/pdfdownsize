@@ -381,8 +381,15 @@ enum MRCPageRewriter {
         // Hinter `lock` (G6: deshalb `nonisolated(unsafe)`, wie ParallelWork).
         nonisolated(unsafe) var results = [MRCProvision?](repeating: nil, count: jobs.count)
         nonisolated(unsafe) var caught: Error?
+        // Wie CompressionPlanner.generateCandidateEntries (Masterplan C4):
+        // Bei Abbruch keine neuen Seiten starten, aber auf die laufenden
+        // WARTEN, bevor geworfen wird. Vorher warf die Schleife sofort –
+        // bis zu `provisionConcurrency` Segmentierungen rechneten weiter und
+        // hielten Dokument und Raster, während der Aufrufer schon fertig war
+        // (und womöglich den nächsten Lauf startete).
+        var cancelledWhileDispatching = false
         for (index, job) in jobs.enumerated() {
-            if let isCancelled, isCancelled() { throw CancellationError() }
+            if let isCancelled, isCancelled() { cancelledWhileDispatching = true; break }
             slots.wait()
             // Weiches Zeitbudget (MRCProvisionBudget): Laufende Seiten werden
             // fertig geprüft, nach Ablauf startet keine weitere. Früher lag
@@ -429,6 +436,7 @@ enum MRCPageRewriter {
             }
         }
         group.wait()
+        if cancelledWhileDispatching || isCancelled?() == true { throw CancellationError() }
         // Nach Budgetende nicht gestartete Seiten gelten als erledigt.
         workProgress?.complete(jobWeights.reduce(0, +) - startedWeight)
         if let caught { throw caught }

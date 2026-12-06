@@ -1976,23 +1976,77 @@ extension PDFCoreDocument {
     ///
     /// Rebuild-tolerant wie `removePageThumbs`: ohne neues `.a` meldet der
     /// Pass (0, 0) als Skip.
-    func minifyContentStreams() throws -> (streams: Int, savedBytes: Int) {
+    ///
+    /// `writerTakesEncoded` (Paket B): nur setzen, wenn der nächste Write ein
+    /// Single-Write ohne Linearisierung ist. Dann kodiert der C-Kern jeden
+    /// geänderten Flate-Strom einmal und der Writer übernimmt die Bytes.
+    func minifyContentStreams(writerTakesEncoded: Bool = false,
+                              isCancelled: (@Sendable () -> Bool)? = nil) throws -> (streams: Int, savedBytes: Int) {
         gate.lock(); defer { gate.unlock() }
-        typealias Fn = @convention(c) (OpaquePointer?, UnsafeMutablePointer<Int32>?,
-                                       UnsafeMutablePointer<Int64>?) -> Int32
         // RTLD_DEFAULT ((void*)-2) ist in Swift nicht als Makro verfügbar.
-        guard let defaultHandle = UnsafeMutableRawPointer(bitPattern: -2),
-              let sym = dlsym(defaultHandle, "pdfcore_minify_content_streams") else {
+        guard let defaultHandle = UnsafeMutableRawPointer(bitPattern: -2) else {
             return (0, 0)
         }
-        let fn = unsafeBitCast(sym, to: Fn.self)
         var streams: Int32 = 0
         var saved: Int64 = 0
-        let rc = fn(handle, &streams, &saved)
+        let rc: Int32
+        if let sym = dlsym(defaultHandle, "pdfcore_minify_content_streams_cancellable") {
+            typealias ShouldContinueFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+            typealias Fn = @convention(c) (OpaquePointer?, Int32, ShouldContinueFn?,
+                                           UnsafeMutableRawPointer?,
+                                           UnsafeMutablePointer<Int32>?,
+                                           UnsafeMutablePointer<Int64>?) -> Int32
+            let fn = unsafeBitCast(sym, to: Fn.self)
+            if let isCancelled {
+                final class CancelBox {
+                    let check: @Sendable () -> Bool
+                    init(_ check: @escaping @Sendable () -> Bool) { self.check = check }
+                }
+                let box = CancelBox(isCancelled)
+                rc = withExtendedLifetime(box) {
+                    fn(handle, writerTakesEncoded ? 1 : 0,
+                       { ctx in
+                           guard let ctx else { return 1 }
+                           let b = Unmanaged<CancelBox>.fromOpaque(ctx).takeUnretainedValue()
+                           return b.check() ? 0 : 1
+                       },
+                       Unmanaged.passUnretained(box).toOpaque(),
+                       &streams, &saved)
+                }
+            } else {
+                rc = fn(handle, writerTakesEncoded ? 1 : 0, nil, nil, &streams, &saved)
+            }
+        } else if let sym = dlsym(defaultHandle, "pdfcore_minify_content_streams_ex") {
+            typealias Fn = @convention(c) (OpaquePointer?, Int32, UnsafeMutablePointer<Int32>?,
+                                           UnsafeMutablePointer<Int64>?) -> Int32
+            let fn = unsafeBitCast(sym, to: Fn.self)
+            rc = fn(handle, writerTakesEncoded ? 1 : 0, &streams, &saved)
+        } else {
+            return (0, 0)
+        }
+        if UInt32(bitPattern: rc) == PDFCORE_ERR_CANCELLED.rawValue {
+            throw CancellationError()
+        }
         guard rc == PDFCORE_OK.rawValue else {
             throw PDFCoreError.checkFailed
         }
         return (Int(streams), Int(saved))
+    }
+
+    /// Type1 → CFF (Type1C), verlustfrei mit Selbstprüfung je Font im
+    /// C-Kern (`pdfcore_convert_type1_fonts`): eexec-verschlüsselte
+    /// /FontFile-Programme werden als nacktes CFF (/FontFile3) geschrieben.
+    /// Never-Grow pro Font-Stream; jede Verweigerung lässt den Font stehen.
+    func convertType1Fonts() throws -> (converted: Int, candidates: Int, savedBytes: Int) {
+        gate.lock(); defer { gate.unlock() }
+        var converted: Int32 = 0
+        var candidates: Int32 = 0
+        var saved: Int64 = 0
+        let rc = pdfcore_convert_type1_fonts(handle, &converted, &candidates, &saved)
+        guard rc == PDFCORE_OK.rawValue else {
+            throw PDFCoreError.checkFailed
+        }
+        return (Int(converted), Int(candidates), Int(saved))
     }
 }
 

@@ -81,6 +81,7 @@ struct PendingWork: Equatable {
 enum PDFdownsizeMain {
     static func main() {
         ProbeMode.runIfRequested()
+        BenchmarkMode.runIfRequested()
         PDFToolsApp.main()
     }
 }
@@ -99,8 +100,6 @@ struct PDFToolsApp: App {
     @StateObject var updateChecker = UpdateChecker()
 
     init() {
-        // Messlauf ohne Oberfläche (`--bench …`): beendet den Prozess selbst.
-        BenchmarkMode.runIfRequested()
         // Temp-Bild-PDFs früherer Sessions wegwerfen (Review P0.4);
         // Dateien der laufenden Session entstehen erst nach diesem Punkt.
         ImageImporter.cleanupStaleImports()

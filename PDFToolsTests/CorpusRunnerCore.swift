@@ -14,7 +14,7 @@ import PDFKit
 /// - Jeder Run schreibt atomar JSON/CSV/Markdown mit identischen Summen.
 ///
 /// Konfiguration (Masterplan Finding 2):
-/// - Korpus-Root: PDFTOOLS_CORPUS_ROOT → ~/Desktop/PDF_small/PDF_Tools-Testcorpus
+/// - Korpus-Root: PDFTOOLS_CORPUS_ROOT → ~/Library/Application Support/PDFdownsize-Testing/Corpus
 /// - Suite:      PDFTOOLS_SUITE      = fast | full | stress (Default: fast)
 /// - Operationen: PDFTOOLS_OPERATION  = Komma-Liste (Default: alle)
 /// - Seed:       PDFTOOLS_SEED       = UInt64 (Default: 42, deterministisch)

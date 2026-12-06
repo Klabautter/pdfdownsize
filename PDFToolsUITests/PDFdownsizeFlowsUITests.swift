@@ -323,6 +323,62 @@ final class PDFdownsizeFlowsUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground, "App hat sich trotzdem beendet")
     }
 
+    // MARK: - 7. Import über „Öffnen mit“/--open: Nicht-PDFs und ungewöhnliche PDFs
+    //
+    // Fehler: (1) eine Nicht-PDF (Text) verschwindet in Komprimieren oder
+    // Organisieren ohne Rückmeldung (Befund 2026-12-05: `route` und
+    // `importDocuments` kehrten still zurück); (2) eine PDF ohne Endung
+    // wird ebenso still verworfen statt als PDF mit falscher Endung benannt;
+    // (3) gültige, aber ungewöhnliche PDFs – nur Besitzerpasswort, Vorspann
+    // vor `%PDF-`, Endung `.PDF` – werden abgelehnt statt geöffnet.
+    func testImportNichtPDFsUndUngewoehnlichePDFs() throws {
+        func notice(_ app: XCUIApplication, containing text: String) -> XCUIElement {
+            app.descendants(matching: .any)
+                // InlineNotice erscheint als StaticText mit dem Satz als `value`.
+                .matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", text, text)).firstMatch
+        }
+
+        let note = workDir.appendingPathComponent("notiz.txt")
+        try Data("Nur Text, keine PDF.".utf8).write(to: note)
+        var app = launch(tool: "compress", open: [note])
+        XCTAssertTrue(notice(app, containing: "„notiz.txt“ ist keine PDF").waitForExistence(timeout: 10),
+                      "Komprimieren: keine Rückmeldung für notiz.txt")
+        snapshot(app, "7-komprimieren-text")
+        app.terminate()
+
+        let source = try scanPDF("quelle.pdf")
+        let noExtension = workDir.appendingPathComponent("Rechnung")
+        try FileManager.default.copyItem(at: source, to: noExtension)
+        app = launch(tool: "compress", open: [noExtension])
+        XCTAssertTrue(notice(app, containing: "„Rechnung“ ist eine PDF, hat aber nicht die Endung .pdf")
+            .waitForExistence(timeout: 10), "PDF ohne Endung nicht benannt")
+        snapshot(app, "7-komprimieren-ohne-endung")
+        app.terminate()
+
+        app = launch(tool: "organize", open: [note])
+        XCTAssertTrue(notice(app, containing: "„notiz.txt“ ist keine PDF").waitForExistence(timeout: 10),
+                      "Organisieren: keine Rückmeldung für notiz.txt")
+        snapshot(app, "7-organisieren-text")
+        app.terminate()
+
+        // Gültige Sonderfälle öffnen sich normal.
+        let ownerOnly = workDir.appendingPathComponent("nur-besitzer.pdf")
+        let doc = try XCTUnwrap(PDFDocument(url: source))
+        XCTAssertTrue(doc.write(to: ownerOnly, withOptions: [.ownerPasswordOption: "besitzer"]))
+        XCTAssertTrue(PDFDocument(url: ownerOnly)?.isEncrypted == true, "Fixture nicht verschlüsselt")
+        let prefixed = workDir.appendingPathComponent("vorspann.pdf")
+        try (Data("MAILHEADER\r\n".utf8) + Data(contentsOf: source)).write(to: prefixed)
+        let upper = workDir.appendingPathComponent("GROSS.PDF")
+        try FileManager.default.copyItem(at: source, to: upper)
+        for file in [ownerOnly, prefixed, upper] {
+            app = launch(tool: "compress", open: [file])
+            XCTAssertTrue(app.buttons["Komprimieren"].waitForExistence(timeout: 20),
+                          "\(file.lastPathComponent) nicht geöffnet")
+            snapshot(app, "7-geoeffnet-\(file.lastPathComponent)")
+            app.terminate()
+        }
+    }
+
     private func waitFor(_ timeout: TimeInterval = 10, _ condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

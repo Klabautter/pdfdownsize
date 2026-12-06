@@ -10,9 +10,8 @@
 #
 # Aufruf:  corpus_root "${1:-}"   → setzt CORPUS_ROOT und CORPUS_ROOT_SOURCE
 
-# Der Vorgabepfad. FEST, so vom Projektinhaber entschieden: Der Korpus liegt
-# neben dem Projekt im selben Arbeitsordner.
-PDFTOOLS_CORPUS_ROOT_DEFAULT="$HOME/Desktop/PDF_small/PDF_Tools-Testcorpus"
+# Lokale Testkopie außerhalb der von macOS geschützten Benutzerordner.
+PDFTOOLS_CORPUS_ROOT_DEFAULT="$HOME/Library/Application Support/PDFdownsize-Testing/Corpus"
 
 corpus_root() {
     local arg="${1:-}"
@@ -22,7 +21,7 @@ corpus_root() {
         CORPUS_ROOT="$PDFTOOLS_CORPUS_ROOT";      CORPUS_ROOT_SOURCE="env:PDFTOOLS_CORPUS_ROOT"
     else
         CORPUS_ROOT="$PDFTOOLS_CORPUS_ROOT_DEFAULT"
-        CORPUS_ROOT_SOURCE="default:PDF_small/PDF_Tools-Testcorpus"
+        CORPUS_ROOT_SOURCE="default:PDFdownsize-Testing/Corpus"
     fi
     # Tilde auflösen, damit ein `~/Korpus` nicht als Verzeichnisname endet.
     case "$CORPUS_ROOT" in "~"/*) CORPUS_ROOT="$HOME/${CORPUS_ROOT#\~/}" ;; esac

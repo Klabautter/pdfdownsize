@@ -267,6 +267,7 @@
 				"$(SRCROOT)/Vendor/openjpeg/NOTICE-openjpeg.md",
 				"$(SRCROOT)/Vendor/harfbuzz/NOTICE-harfbuzz.md",
 				"$(SRCROOT)/Vendor/libdeflate/NOTICE-libdeflate.md",
+				"$(SRCROOT)/Vendor/pdfcore/NOTICE-fonttools-tables.md",
 			);
 			name = EmbedVendorQPDF;
 			outputPaths = (
@@ -283,6 +284,7 @@
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/ReleaseEvidence/NOTICE-openjpeg.md",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/ReleaseEvidence/NOTICE-harfbuzz.md",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/ReleaseEvidence/NOTICE-libdeflate.md",
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/ReleaseEvidence/NOTICE-fonttools-tables.md",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;

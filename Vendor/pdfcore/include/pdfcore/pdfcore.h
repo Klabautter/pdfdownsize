@@ -265,6 +265,63 @@ int pdfcore_minify_content_streams(pdfcore_document_t *doc,
                                    int *streamsMinified,
                                    long long *bytesSavedEstimate);
 
+/// Wie `pdfcore_minify_content_streams`. `writer_takes_encoded` != 0 sichert
+/// zu, dass der nächste Write ein Single-Write ohne Linearisierung ist: Dann
+/// werden geänderte Flate-Streams EINMAL kodiert, vollständig zurückgelesen
+/// und mit /FlateDecode + setFilterOnWrite(false) übergeben, statt vom Writer
+/// dekodiert und erneut kodiert zu werden. Verschlüsselte Eingaben, aktives
+/// Zopfli und jeder Kodier-/Prüffehler laufen über den bisherigen Weg.
+int pdfcore_minify_content_streams_ex(pdfcore_document_t *doc,
+                                      int writer_takes_encoded,
+                                      int *streamsMinified,
+                                      long long *bytesSavedEstimate);
+
+/// Wie `pdfcore_minify_content_streams_ex` mit Abbruch-Callback: gibt
+/// `should_continue(context)` 0 zurück, starten keine neuen Streams/Batches
+/// mehr, laufende Worker werden sauber beendet, temporäre Ergebnisse verworfen
+/// und `PDFCORE_ERR_CANCELLED` zurückgegeben.
+int pdfcore_minify_content_streams_cancellable(
+    pdfcore_document_t *doc,
+    int writer_takes_encoded,
+    int (*should_continue)(void *context),
+    void *context,
+    int *streamsMinified,
+    long long *bytesSavedEstimate);
+
+/// Type1 → CFF (Type1C): eingebettete /FontFile-Programme verlustfrei in
+/// nacktes CFF umschreiben (/FontFile3 /Subtype /Type1C). Jede Konvertierung
+/// wird vor dem Ersetzen zurückgelesen und Glyphe für Glyphe gegen den
+/// Type1-Interpreter geprüft (Umrisse, Breiten, Hints, Kodierung exakt);
+/// seac/sbw/MM/Counter-Hints, PaintType ≠ 0, Fonts an Nicht-Type1-Dicts und
+/// Dokumente unter PDF 1.2 bleiben unberührt. Never-Grow pro Font-Stream
+/// (Flate Level 9 gegen die rohen Bytes). 0=ok, -1 bei ungültigem Handle.
+int pdfcore_convert_type1_fonts(pdfcore_document_t *doc,
+                                int *fontsConverted,
+                                int *fontsCandidates,
+                                long long *bytesSavedEstimate);
+
+/// Grenzen je Font für die Type1→CFF-Konvertierung. 0 = Standard; Werte
+/// können die Standards nur SENKEN, nie anheben. Standards: 16 MiB
+/// dekodiertes Programm (beim Lesen erzwungen), 50 Mio. Interpreter-Schritte
+/// (kumulativ über alle Glyphen/Subr-Aufrufe inkl. Rücklesen), 2 Mio.
+/// Umriss-Einheiten (Segmente + Stems + Hint-Sätze), 16 MiB CFF.
+typedef struct {
+    long long max_decoded_bytes;
+    long long max_interpreter_steps;
+    long long max_outline_units;
+    long long max_cff_bytes;
+} pdfcore_type1_cff_limits;
+
+/// Wie pdfcore_convert_type1_fonts, mit optionalen (senkenden) Grenzen und
+/// Zähler der Fonts, die wegen einer Grenze unverändert blieben.
+/// `limits` darf NULL sein (= Standards).
+int pdfcore_convert_type1_fonts_limited(pdfcore_document_t *doc,
+                                        pdfcore_type1_cff_limits const *limits,
+                                        int *fontsConverted,
+                                        int *fontsCandidates,
+                                        int *fontsSkippedLimit,
+                                        long long *bytesSavedEstimate);
+
 /// Öffnet ein Dokument. Gibt NULL bei Fehler zurück; `status` (optional) erhält den Code.
 pdfcore_document_t *pdfcore_open(const char *path, pdfcore_status *status);
 

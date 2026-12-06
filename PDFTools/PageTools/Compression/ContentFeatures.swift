@@ -96,7 +96,7 @@ enum PageContentClass: String, Codable, Sendable, CaseIterable {
 /// Analyse EINER Seite (Masterplan §5.4). Grundlage der Scan-Erkennung und
 /// später des MRC-Pfads (der nur auf sicher als Scan klassifizierten
 /// Rasterseiten laufen darf – Prinzip 5).
-struct PageAnalysis: Codable, Sendable {
+struct PageAnalysis: Codable, Sendable, Equatable {
     let pageIndex: Int
     /// Seitenfläche in pt² (MediaBox).
     let pageArea: Double

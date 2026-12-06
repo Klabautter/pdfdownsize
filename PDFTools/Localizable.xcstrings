@@ -409,6 +409,38 @@
         }
       }
     },
+    "%lld Dateien wurden nicht übernommen, weil sie keine PDFs sind: %@.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Dateien wurden nicht übernommen, weil sie keine PDFs sind: %@."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld files were not added because they are not PDFs: %2$@."
+          }
+        }
+      }
+    },
+    "%lld Dateien wurden nicht übernommen: %@. Darunter sind PDFs ohne die Endung .pdf – bitte im Finder in „….pdf“ umbenennen und erneut hinzufügen.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Dateien wurden nicht übernommen: %@. Darunter sind PDFs ohne die Endung .pdf – bitte im Finder in „….pdf“ umbenennen und erneut hinzufügen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld files were not added: %2$@. Some of them are PDFs without the .pdf extension – rename them to “….pdf” in the Finder and add them again."
+          }
+        }
+      }
+    },
     "%lld Dokumente": {
       "localizations": {
         "de": {
@@ -805,6 +837,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld of %lld compressed"
+          }
+        }
+      }
+    },
+    "%lld weitere": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld weitere"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld more"
           }
         }
       }
@@ -3981,6 +4029,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "No matches"
+          }
+        }
+      }
+    },
+    "Keine der Dateien hat die Endung .pdf. PDFs mit anderer Endung bitte im Finder in „….pdf“ umbenennen.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine der Dateien hat die Endung .pdf. PDFs mit anderer Endung bitte im Finder in „….pdf“ umbenennen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None of the files ends in .pdf. Please rename PDFs with a different extension to “….pdf” in the Finder."
+          }
+        }
+      }
+    },
+    "Keine der Dateien ist eine PDF. PDFdownsize öffnet PDF-Dateien und Bilder.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine der Dateien ist eine PDF. PDFdownsize öffnet PDF-Dateien und Bilder."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None of the files is a PDF. PDFdownsize opens PDF files and images."
           }
         }
       }
@@ -7639,6 +7719,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "—"
+          }
+        }
+      }
+    },
+    "„%@“ ist eine PDF, hat aber nicht die Endung .pdf. Benenne sie im Finder in „….pdf“ um und öffne sie erneut.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ ist eine PDF, hat aber nicht die Endung .pdf. Benenne sie im Finder in „….pdf“ um und öffne sie erneut."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” is a PDF but doesn’t end in .pdf. Rename it to “….pdf” in the Finder and open it again."
+          }
+        }
+      }
+    },
+    "„%@“ ist keine PDF. PDFdownsize öffnet PDF-Dateien und Bilder.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ ist keine PDF. PDFdownsize öffnet PDF-Dateien und Bilder."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” is not a PDF. PDFdownsize opens PDF files and images."
+          }
+        }
+      }
+    },
+    "„%@“ wurde nicht übernommen, weil sie keine PDF ist.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ wurde nicht übernommen, weil sie keine PDF ist."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” was not added because it is not a PDF."
+          }
+        }
+      }
+    },
+    "„%@“ wurde nicht übernommen: Sie ist eine PDF, hat aber nicht die Endung .pdf. Benenne sie im Finder in „….pdf“ um und füge sie erneut hinzu.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "„%@“ wurde nicht übernommen: Sie ist eine PDF, hat aber nicht die Endung .pdf. Benenne sie im Finder in „….pdf“ um und füge sie erneut hinzu."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” was not added: it is a PDF but doesn’t end in .pdf. Rename it to “….pdf” in the Finder and add it again."
           }
         }
       }

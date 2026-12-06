@@ -100,6 +100,15 @@ struct CompressionView: View {
                                  onUnlock: { viewModel.unlock(password: $0) },
                                  passwordError: viewModel.passwordError,
                                  isUnlocking: viewModel.isUnlocking)
+                // Ein auf die Ablehnungsfläche gezogenes Nicht-PDF meldet sich
+                // hier – die Fläche selbst zeigt keinen Fehlertext.
+                .overlay(alignment: .bottom) {
+                    if let error = viewModel.errorMessage {
+                        InlineNotice(message: error, onDismiss: { viewModel.errorMessage = nil })
+                            .frame(maxWidth: 420)
+                            .padding(24)
+                    }
+                }
                 .dropTargetOverlay(isTargeted, inset: 12)
         } else {
             SingleStage(viewModel: viewModel, isTargeted: isTargeted,
@@ -117,18 +126,18 @@ struct CompressionView: View {
             if !images.isEmpty, let onForeignFiles {
                 onForeignFiles(images)
             } else {
-                viewModel.errorMessage = String(localized: "Bitte nur PDF-Dateien ablegen.")
+                viewModel.errorMessage = DocumentProbe.unsupportedFilesMessage(for: urls)
             }
             return true
         }
         // Auf eine geöffnete Datei oder Liste abgelegt: hinzufügen statt ersetzen.
+        // Übergeben wird die ganze Auswahl: `selectMany` nimmt die PDFs und
+        // nennt, was übersprungen wurde (gemischte Auswahl).
         discardGuard.runAfterProbe(pdfs, ifUnsaved: viewModel.hasUnsavedResult) {
             if viewModel.inputURL != nil || !viewModel.bulkInputs.isEmpty {
-                viewModel.add(pdfs)
-            } else if pdfs.count == 1, let url = pdfs.first {
-                viewModel.select(url)
+                viewModel.add(urls)
             } else {
-                viewModel.selectMany(pdfs)
+                viewModel.selectMany(urls)
             }
         }
         return true
