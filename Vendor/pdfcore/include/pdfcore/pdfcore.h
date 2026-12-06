@@ -295,6 +295,25 @@ int pdfcore_minify_content_streams_cancellable(
     int *streamsMinified,
     long long *bytesSavedEstimate);
 
+/// Wie `pdfcore_minify_content_streams_cancellable`, zusätzlich mit
+/// CTM-skalenbewusster Pfad-Koordinaten-Quantisierung (`quantize_vectors != 0`,
+/// NUR für Smart/Klein – Qualität ruft stets mit `quantize_vectors = 0` auf):
+///   - `m`/`l` Polyline-Koordinaten: max. 0.10 pt Seitenraum-Euklid-Versatz
+///     (in kubikhaltigen Pfaden 0.05 pt zur Kink-Vermeidung)
+///   - `c`/`v`/`y` kubische Kurven & `re` Rechtecke: max. 0.05 pt Seitenraum
+///   - Textblöcke (`BT..ET`), `cm`, Marked Content (`BMC`/`BDC`/`EMC`/`MP`/
+///     `DP`), Clip-Pfade (`W`/`W*`), gemischte Zustands-Pfade und Farb-/
+///     Zustandsoperatoren bleiben exakt unberührt.
+///   - Striktes Never-Grow pro Stream auf komprimierten Bytes.
+int pdfcore_minify_content_streams_v2(
+    pdfcore_document_t *doc,
+    int writer_takes_encoded,
+    int quantize_vectors,
+    int (*should_continue)(void *context),
+    void *context,
+    int *streamsMinified,
+    long long *bytesSavedEstimate);
+
 /// Type1 → CFF (Type1C): eingebettete /FontFile-Programme verlustfrei in
 /// nacktes CFF umschreiben (/FontFile3 /Subtype /Type1C). Jede Konvertierung
 /// wird vor dem Ersetzen zurückgelesen und Glyphe für Glyphe gegen den

@@ -587,15 +587,20 @@ enum CompressionExecutor {
         // Content-Minify: NACH Thumbs, VOR Metadaten/Write. Immer aktiv im
         // traceVersion-2-Plan – Whitelist-regeln im C-Kern, Never-Grow pro
         // Stream, Validator (Text/Render) fängt jede Abweichung fail-closed.
+        // Stage-2 Impl A: CTM-skalenbewusste Pfad-Koordinaten-Quantisierung
+        // NUR für Smart (.balanced) und Klein (.smallest); Qualität
+        // (.bestQuality) bleibt 100 % verlustfrei auf allen Vektorkoordinaten.
         var minifiedStreams = 0
         var minifiedSaved = 0
         if plan.traceVersion >= 2 {
+            let quantizeVectors = (plan.goal == .balanced || plan.goal == .smallest)
             let stats = try StageTimer.run(stageTimer, .resourceGCMs) {
                 try pass("minify", fallback: (streams: 0, savedBytes: 0)) {
                     // Paket B: Nur der Single-Write ohne Linearisierung
                     // übernimmt vorab kodierte Inhaltsstreams unverändert.
                     try activeDocument.minifyContentStreams(
                         writerTakesEncoded: singleWrite && plan.linearizationPolicy == .none,
+                        quantizeVectors: quantizeVectors,
                         isCancelled: isCancelled)
                 }
             }

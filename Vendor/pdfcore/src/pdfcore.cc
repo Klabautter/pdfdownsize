@@ -12069,16 +12069,26 @@ void minDropEmptySaveRestore(std::vector<MinToken>& tokens)
     }
 }
 
-/// Minifiziert EINEN dekodierten Content-Strom. false = unverändert lassen
-/// (Fehlform, Cap, kein Vorteil). true + out = kleinere Bytes.
-bool minMinifyOne(std::string const& decoded, std::string& out)
+/// Minifiziert EINEN dekodierten Content-Strom (verlustfrei). false = unverändert
+/// lassen (Fehlform, Cap, kein Vorteil). true + out = kleinere Bytes.
+size_t minSerializedSize(std::vector<MinToken> const& tokens)
 {
-    MinParser parser(decoded);
-    std::vector<MinToken> tokens;
-    if (!parser.parseTokens(tokens, 0)) { return false; }
-    minDropEmptySaveRestore(tokens);
+    size_t sz = 0;
+    bool first = true;
+    MinTok prev = MinTok::Comment;
+    for (auto const& t : tokens) {
+        if (!first && minNeedSpace(prev, t.type)) { ++sz; }
+        sz += t.text.size();
+        prev = t.type;
+        first = false;
+    }
+    return sz;
+}
+
+std::string minEmitTokens(std::vector<MinToken> const& tokens, size_t reserveHint)
+{
     std::string compact;
-    compact.reserve(decoded.size());
+    compact.reserve(reserveHint);
     bool first = true;
     MinTok prev = MinTok::Comment;
     for (auto const& t : tokens) {
@@ -12089,15 +12099,1122 @@ bool minMinifyOne(std::string const& decoded, std::string& out)
         prev = t.type;
         first = false;
     }
+    return compact;
+}
+
+bool minMinifyOne(std::string const& decoded, std::string& out)
+{
+    MinParser parser(decoded);
+    std::vector<MinToken> tokens;
+    if (!parser.parseTokens(tokens, 0)) { return false; }
+    minDropEmptySaveRestore(tokens);
+    std::string compact = minEmitTokens(tokens, decoded.size());
     if (compact.size() >= decoded.size()) { return false; }
     out.swap(compact);
     return true;
+}
+
+// MARK: - Stage-2 Impl A: CTM-Scale-Aware Path-Only Vector Coordinate Quantizer
+//
+// Aktiviert NUR für Smart/Klein (`quantize_vectors != 0` in
+// `pdfcore_minify_content_streams_v2`). Qualität ruft stets mit 0 auf und
+// bleibt 100 % verlustfrei auf allen Vektorkoordinaten.
+//
+// Sicherheitsgrenzen (fail-closed):
+//   - BT..ET Textblöcke, cm-Matrizen, Marked Content (BMC/BDC/EMC/MP/DP +
+//     /MCID), Farb-/Zustandsoperatoren, Clip-Pfade (W/W*) und gemischte
+//     Zustands-Pfade werden NIE quantisiert.
+//   - Lokaler CTM-Stack (q/Q/cm) + Seiten-/UserUnit + konservative Form-XObject-
+//     Spektralnorm-Obergrenzen; unsichere/unbekannte/zyklische Formen sowie
+//     /AP-/SMask-/Pattern-/CharProcs-/AcroForm-Formen bleiben unquantisiert.
+//   - m/l-Polylines: 0.10 pt Seitenraum-Euklid-Grenze (in kubikhaltigen Pfaden
+//     0.05 pt, um Kinks an umrissenen Glyphen wie SRM auszuschließen).
+//   - c/v/y kubische Kurven & re Rechtecke: 0.05 pt Seitenraum-Grenze (bei re
+//     zusätzlicher Hairline-Schutz: w/h != 0 rundet nie auf 0).
+//   - Exakte Ganzzahl-Gitter-Kollabierung redundanter/monoton-achsenkollinearer
+//     Innen-`l`-Punkte ausschließlich in reinen Füllpfaden (f/F/f*).
+
+struct MinMat2D {
+    double a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = 0.0, f = 0.0;
+};
+
+inline MinMat2D minMatMul(MinMat2D const& m, MinMat2D const& n)
+{
+    return {
+        m.a * n.a + m.c * n.b,
+        m.b * n.a + m.d * n.b,
+        m.a * n.c + m.c * n.d,
+        m.b * n.c + m.d * n.d,
+        m.a * n.e + m.c * n.f + m.e,
+        m.b * n.e + m.d * n.f + m.f
+    };
+}
+
+inline bool minMatIsFinite(MinMat2D const& m)
+{
+    return std::isfinite(m.a) && std::isfinite(m.b)
+        && std::isfinite(m.c) && std::isfinite(m.d)
+        && std::isfinite(m.e) && std::isfinite(m.f);
+}
+
+inline bool minMatIsIdentity(MinMat2D const& m)
+{
+    return m.a == 1.0 && m.b == 0.0 && m.c == 0.0
+        && m.d == 1.0 && m.e == 0.0 && m.f == 0.0;
+}
+
+/// Größter Singulärwert (Spektralnorm) des 2x2-Linearteils [[a,c],[b,d]].
+inline double minMatSpectralNorm(MinMat2D const& m)
+{
+    double s = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
+    double det = m.a * m.d - m.b * m.c;
+    double disc = s * s - 4.0 * det * det;
+    if (disc < 0.0) { disc = 0.0; }
+    double lambdaMax = 0.5 * (s + std::sqrt(disc));
+    return lambdaMax > 0.0 ? std::sqrt(lambdaMax) : 0.0;
+}
+
+struct MinQuantContext {
+    bool enabled = false;
+    double outerScale = 1.0;
+    MinMat2D initialCTM{};
+    std::vector<MinMat2D> initialStack;
+    bool initialInText = false;
+};
+
+/// Locale-unabhängiger ASCII-Dezimalparser für `MinTok::Num`.
+inline bool minParseAsciiDouble(std::string const& s, double& out)
+{
+    if (s.empty()) { return false; }
+    size_t i = 0;
+    bool neg = false;
+    if (s[i] == '-') { neg = true; ++i; }
+    else if (s[i] == '+') { ++i; }
+    double val = 0.0;
+    bool anyDigit = false;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+        anyDigit = true;
+        val = val * 10.0 + static_cast<double>(s[i] - '0');
+        ++i;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        double frac = 0.0;
+        double div = 1.0;
+        int sig = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            anyDigit = true;
+            if (sig < 18) {
+                frac = frac * 10.0 + static_cast<double>(s[i] - '0');
+                div *= 10.0;
+                ++sig;
+            }
+            ++i;
+        }
+        val += frac / div;
+    }
+    if (i != s.size() || !anyDigit || !std::isfinite(val)) { return false; }
+    out = neg ? -val : val;
+    return true;
+}
+
+/// Wählt die maximale Zehnerpotenz-Gitterweite `10^exp10 <= limit` (wie im
+/// Stage-2-C-Prototyp). Gibt false zurück, wenn das Gitter feiner als 1e-6 ist.
+inline bool minChooseGridExp10(double limit, int& exp10Out)
+{
+    if (!std::isfinite(limit) || limit <= 0.0) { return false; }
+    int e = static_cast<int>(std::floor(std::log10(limit)));
+    if (e < -6) { return false; }
+    if (e > 6) { e = 6; }
+    exp10Out = e;
+    return true;
+}
+
+/// Quantisiert `v` auf das Gitter `10^exp10` (-6 <= exp10 <= 6) und erzeugt
+/// den kürzesten gültigen PDF-Zahlenstring (nie "-0").
+inline bool minQuantizeCoord(double v, int exp10, int64_t& qOut, std::string& strOut)
+{
+    static constexpr double kPow10[7] = {
+        1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0
+    };
+    static constexpr uint64_t kPow10U[7] = {
+        1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL
+    };
+    if (!std::isfinite(v)) { return false; }
+    double scaled = (exp10 < 0) ? (v * kPow10[-exp10]) : (v / kPow10[exp10]);
+    if (!std::isfinite(scaled) || std::fabs(scaled) > 1e15) { return false; }
+    int64_t q = static_cast<int64_t>(std::llround(scaled));
+    qOut = q;
+    if (q == 0) {
+        strOut = "0";
+        return true;
+    }
+    bool neg = (q < 0);
+    uint64_t u = neg
+        ? (static_cast<uint64_t>(-(q + 1)) + 1ULL)
+        : static_cast<uint64_t>(q);
+    char buf[64];
+    if (exp10 >= 0) {
+        uint64_t val = u * kPow10U[exp10];
+        int n = std::snprintf(buf, sizeof(buf), "%s%llu",
+                              neg ? "-" : "",
+                              static_cast<unsigned long long>(val));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) { return false; }
+        strOut.assign(buf, static_cast<size_t>(n));
+        return true;
+    }
+    int fracDigits = -exp10; // 1..6
+    uint64_t inv = kPow10U[fracDigits];
+    uint64_t ip = u / inv;
+    uint64_t fp = u % inv;
+    if (fp == 0) {
+        int n = std::snprintf(buf, sizeof(buf), "%s%llu",
+                              neg ? "-" : "",
+                              static_cast<unsigned long long>(ip));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) { return false; }
+        strOut.assign(buf, static_cast<size_t>(n));
+        return true;
+    }
+    char fracBuf[8];
+    for (int d = fracDigits - 1; d >= 0; --d) {
+        fracBuf[d] = static_cast<char>('0' + (fp % 10ULL));
+        fp /= 10ULL;
+    }
+    int fracLen = fracDigits;
+    while (fracLen > 0 && fracBuf[fracLen - 1] == '0') { --fracLen; }
+    strOut.clear();
+    if (neg) { strOut.push_back('-'); }
+    if (ip > 0) {
+        int n = std::snprintf(buf, sizeof(buf), "%llu",
+                              static_cast<unsigned long long>(ip));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) { return false; }
+        strOut.append(buf, static_cast<size_t>(n));
+    }
+    strOut.push_back('.');
+    strOut.append(fracBuf, static_cast<size_t>(fracLen));
+    return true;
+}
+
+inline int minPathOpArity(std::string const& op)
+{
+    if (op == "m" || op == "l") { return 2; }
+    if (op == "c") { return 6; }
+    if (op == "v" || op == "y" || op == "re") { return 4; }
+    if (op == "h") { return 0; }
+    return -1;
+}
+
+inline bool minIsPaintOp(std::string const& op)
+{
+    return op == "S" || op == "s" || op == "f" || op == "F" || op == "f*"
+        || op == "B" || op == "B*" || op == "b" || op == "b*" || op == "n";
+}
+
+inline bool minIsFillOnlyPaintOp(std::string const& op)
+{
+    return op == "f" || op == "F" || op == "f*";
+}
+
+inline bool minIsClipOp(std::string const& op)
+{
+    return op == "W" || op == "W*";
+}
+
+struct MinStmt {
+    size_t startIdx = 0; // inklusiv
+    size_t opIdx = 0;    // Index des Op/Inline-Tokens
+};
+
+/// Hilfsfunktion: extrahiert 6 endliche Zahlen für `cm` aus einer Anweisung
+/// (ignoriert Kommentare zwischen Operanden; schlägt bei fremden Typen fehl).
+bool minParseCmOperands(std::vector<MinToken> const& tokens,
+                        MinStmt const& stmt,
+                        MinMat2D& out)
+{
+    double vals[6];
+    int n = 0;
+    for (size_t i = stmt.startIdx; i < stmt.opIdx; ++i) {
+        if (tokens[i].type == MinTok::Comment) { continue; }
+        if (tokens[i].type != MinTok::Num || n >= 6) { return false; }
+        if (!minParseAsciiDouble(tokens[i].text, vals[n])) { return false; }
+        ++n;
+    }
+    if (n != 6) { return false; }
+    out = { vals[0], vals[1], vals[2], vals[3], vals[4], vals[5] };
+    return minMatIsFinite(out);
+}
+
+/// Wendet die CTM-skalenbewusste Pfad-Koordinaten-Quantisierung auf einen
+/// vollständig geparsten Token-Strom an. Verändert ausschließlich numerische
+/// Operanden sicherer Pfad-Operatoren außerhalb von BT..ET/Clip/Mixed-State.
+void minQuantizePathTokens(std::vector<MinToken>& tokens,
+                           MinQuantContext const& qctx,
+                           bool& didQuantize)
+{
+    didQuantize = false;
+    if (!qctx.enabled || !std::isfinite(qctx.outerScale)
+        || qctx.outerScale <= 0.0 || !minMatIsFinite(qctx.initialCTM)) {
+        return;
+    }
+
+    static constexpr double kSqrt2 = 1.4142135623730950488;
+    static constexpr double kTolPolylinePt = 0.10;
+    static constexpr double kTolCurveRectPt = 0.05;
+    static constexpr size_t kMaxCtmStackDepth = 1024;
+
+    MinMat2D ctm = qctx.initialCTM;
+    std::vector<MinMat2D> ctmStack = qctx.initialStack;
+    bool inText = qctx.initialInText;
+    bool broken = (ctmStack.size() > kMaxCtmStackDepth);
+
+    std::vector<MinToken> out;
+    out.reserve(tokens.size());
+
+    std::vector<MinStmt> curPath;
+    MinMat2D pathCTM = ctm;
+    bool pathUnsafe = false;
+
+    auto emitRange = [&](size_t from, size_t toExclusive) {
+        for (size_t i = from; i < toExclusive; ++i) {
+            out.push_back(tokens[i]);
+        }
+    };
+
+    auto emitStmtVerbatim = [&](MinStmt const& st) {
+        emitRange(st.startIdx, st.opIdx + 1);
+    };
+
+    auto flushPath = [&](MinStmt const* paintStmt) {
+        if (curPath.empty()) { return; }
+        bool eligible = (paintStmt != nullptr) && !pathUnsafe && !broken
+            && !inText;
+        std::string const* paintOp = nullptr;
+        if (eligible) {
+            paintOp = &tokens[paintStmt->opIdx].text;
+            // `n` zeichnet nicht (Clip-Endoperator oder No-op) – nicht anfassen.
+            if (*paintOp == "n") { eligible = false; }
+            // Paint-Operator darf keine Operanden tragen.
+            if (paintStmt->startIdx != paintStmt->opIdx) { eligible = false; }
+        }
+        double localNorm = 0.0;
+        if (eligible) {
+            localNorm = minMatSpectralNorm(pathCTM) * qctx.outerScale;
+            if (!std::isfinite(localNorm) || localNorm <= 1e-12
+                || localNorm >= 1e12) {
+                eligible = false;
+            }
+        }
+        if (!eligible) {
+            for (auto const& st : curPath) { emitStmtVerbatim(st); }
+            if (paintStmt) { emitStmtVerbatim(*paintStmt); }
+            curPath.clear();
+            pathUnsafe = false;
+            return;
+        }
+
+        // Subpath-Weise Erkennung kubik-dominierter Pfade (z. B. umrissene
+        // Glyphen wie in SRM): nur dort bleiben m/l auf dem 0.05-pt-Gitter der
+        // Kubiken, um Kinks an Stämmen zu verhindern. Reine und dominierte
+        // Polylines (z. B. statab-Kartenpolygone) nutzen volle 0.10 pt für m/l,
+        // während alle c/v/y und re stets konservativ bei 0.05 pt bleiben.
+        std::vector<bool> stmtCubicTight(curPath.size(), false);
+        {
+            size_t subStart = 0;
+            int subML = 0;
+            int subCubic = 0;
+            auto closeSub = [&](size_t subEnd) {
+                if (subCubic > 0 && subML <= subCubic * 2) {
+                    for (size_t j = subStart; j < subEnd; ++j) {
+                        stmtCubicTight[j] = true;
+                    }
+                }
+            };
+            for (size_t idx = 0; idx < curPath.size(); ++idx) {
+                std::string const& op = tokens[curPath[idx].opIdx].text;
+                if (op == "m" || op == "re") {
+                    if (idx > subStart) { closeSub(idx); }
+                    subStart = idx;
+                    subML = (op == "m") ? 1 : 0;
+                    subCubic = 0;
+                } else if (op == "l") {
+                    ++subML;
+                } else if (op == "c" || op == "v" || op == "y") {
+                    ++subCubic;
+                }
+            }
+            closeSub(curPath.size());
+        }
+
+        int expMLPoly = 0;
+        int expCubic = 0;
+        int expRe = 0;
+        bool const hasMLPolyGrid = minChooseGridExp10(kSqrt2 * kTolPolylinePt / localNorm, expMLPoly);
+        bool const hasCubicGrid = minChooseGridExp10(kSqrt2 * kTolCurveRectPt / localNorm, expCubic);
+        // Für `re` addieren sich x+w und y+h: halbe Gitterweite hält alle 4 Ecken <= 0.05 pt.
+        bool const hasReGrid = minChooseGridExp10(kTolCurveRectPt / (kSqrt2 * localNorm), expRe);
+
+        struct QuantStmtResult {
+            std::string qNums[6];
+            int numCount = 0;
+            bool hasGridPoint = false;
+            int gridExp = 0;
+            int64_t qx = 0;
+            int64_t qy = 0;
+            bool removed = false;
+        };
+        std::vector<QuantStmtResult> qres(curPath.size());
+
+        for (size_t idx = 0; idx < curPath.size(); ++idx) {
+            MinStmt const& st = curPath[idx];
+            std::string const& op = tokens[st.opIdx].text;
+            int arity = minPathOpArity(op);
+            if (arity <= 0) { continue; }
+            qres[idx].numCount = arity;
+
+            bool useGrid = false;
+            int expUse = 0;
+            bool isRe = false;
+            bool isML = false;
+            if (op == "m" || op == "l") {
+                useGrid = stmtCubicTight[idx] ? hasCubicGrid : hasMLPolyGrid;
+                expUse = stmtCubicTight[idx] ? expCubic : expMLPoly;
+                isML = true;
+            } else if (op == "c" || op == "v" || op == "y") {
+                useGrid = hasCubicGrid;
+                expUse = expCubic;
+            } else if (op == "re") {
+                useGrid = hasReGrid;
+                expUse = expRe;
+                isRe = true;
+            }
+
+            bool allOk = useGrid;
+            int64_t qvals[6] = { 0, 0, 0, 0, 0, 0 };
+            for (int k = 0; k < arity; ++k) {
+                std::string const& orig = tokens[st.startIdx + static_cast<size_t>(k)].text;
+                qres[idx].qNums[k] = orig;
+                if (!useGrid) { continue; }
+                double val = 0.0;
+                if (!minParseAsciiDouble(orig, val)) {
+                    allOk = false;
+                    continue;
+                }
+                int64_t qv = 0;
+                std::string qs;
+                if (!minQuantizeCoord(val, expUse, qv, qs)) {
+                    allOk = false;
+                    continue;
+                }
+                // Hairline-Schutz für `re`: nicht-null Breite/Höhe darf nie auf 0 kollabieren.
+                if (isRe && k >= 2 && val != 0.0 && qv == 0) {
+                    continue;
+                }
+                qvals[k] = qv;
+                if (qs != orig) {
+                    qres[idx].qNums[k] = std::move(qs);
+                    didQuantize = true;
+                }
+            }
+            if (isML && allOk) {
+                qres[idx].hasGridPoint = true;
+                qres[idx].gridExp = expUse;
+                qres[idx].qx = qvals[0];
+                qres[idx].qy = qvals[1];
+            }
+        }
+
+        // Exakte Ganzzahl-Gitter-Kollabierung in reinen Füllpfaden (f/F/f*):
+        // entfernt aufeinanderfolgende Null-Längen-`l` und monoton
+        // achsenkollineare Innen-`l`-Punkte ohne jede zusätzliche Geometrieänderung.
+        if (paintOp && minIsFillOnlyPaintOp(*paintOp)) {
+            std::vector<size_t> chain;
+            int chainExp = 0;
+            for (size_t idx = 0; idx < curPath.size(); ++idx) {
+                std::string const& op = tokens[curPath[idx].opIdx].text;
+                if (op == "m" && qres[idx].hasGridPoint) {
+                    chain.clear();
+                    chain.push_back(idx);
+                    chainExp = qres[idx].gridExp;
+                } else if (op == "l" && qres[idx].hasGridPoint && !chain.empty()
+                           && qres[idx].gridExp == chainExp) {
+                    auto const& prevPt = qres[chain.back()];
+                    auto const& curPt = qres[idx];
+                    if (curPt.qx == prevPt.qx && curPt.qy == prevPt.qy) {
+                        qres[idx].removed = true;
+                        didQuantize = true;
+                        continue;
+                    }
+                    chain.push_back(idx);
+                    while (chain.size() >= 3) {
+                        size_t n = chain.size();
+                        auto const& p0 = qres[chain[n - 3]];
+                        auto const& p1 = qres[chain[n - 2]];
+                        auto const& p2 = qres[chain[n - 1]];
+                        bool vertCol = (p0.qx == p1.qx && p1.qx == p2.qx)
+                            && ((p0.qy <= p1.qy && p1.qy <= p2.qy)
+                                || (p2.qy <= p1.qy && p1.qy <= p0.qy));
+                        bool horizCol = (p0.qy == p1.qy && p1.qy == p2.qy)
+                            && ((p0.qx <= p1.qx && p1.qx <= p2.qx)
+                                || (p2.qx <= p1.qx && p1.qx <= p0.qx));
+                        if (!vertCol && !horizCol) { break; }
+                        qres[chain[n - 2]].removed = true;
+                        didQuantize = true;
+                        chain.erase(chain.begin() + static_cast<std::ptrdiff_t>(n - 2));
+                    }
+                } else {
+                    chain.clear();
+                }
+            }
+        }
+
+        for (size_t idx = 0; idx < curPath.size(); ++idx) {
+            if (qres[idx].removed) { continue; }
+            MinStmt const& st = curPath[idx];
+            if (qres[idx].numCount > 0) {
+                for (int k = 0; k < qres[idx].numCount; ++k) {
+                    out.push_back({ MinTok::Num, qres[idx].qNums[k] });
+                }
+                out.push_back(tokens[st.opIdx]);
+            } else {
+                emitStmtVerbatim(st);
+            }
+        }
+        emitStmtVerbatim(*paintStmt);
+        curPath.clear();
+        pathUnsafe = false;
+    };
+
+    size_t stmtStart = 0;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i].type != MinTok::Op && tokens[i].type != MinTok::Inline) {
+            continue;
+        }
+        MinStmt stmt{ stmtStart, i };
+        stmtStart = i + 1;
+
+        if (tokens[i].type == MinTok::Inline) {
+            if (!curPath.empty()) {
+                curPath.push_back(stmt);
+                pathUnsafe = true;
+            } else {
+                emitStmtVerbatim(stmt);
+            }
+            continue;
+        }
+
+        std::string const& op = tokens[i].text;
+        int pathArity = minPathOpArity(op);
+        if (pathArity >= 0) {
+            if (curPath.empty()) {
+                pathCTM = ctm;
+                pathUnsafe = broken || inText;
+            }
+            size_t operandCount = stmt.opIdx - stmt.startIdx;
+            if (operandCount != static_cast<size_t>(pathArity)) {
+                pathUnsafe = true;
+            } else {
+                for (size_t k = stmt.startIdx; k < stmt.opIdx; ++k) {
+                    if (tokens[k].type != MinTok::Num) {
+                        pathUnsafe = true;
+                        break;
+                    }
+                }
+            }
+            curPath.push_back(stmt);
+            continue;
+        }
+
+        if (minIsClipOp(op)) {
+            if (!curPath.empty()) {
+                curPath.push_back(stmt);
+                pathUnsafe = true;
+            } else {
+                emitStmtVerbatim(stmt);
+            }
+            continue;
+        }
+
+        if (minIsPaintOp(op) && !curPath.empty()) {
+            flushPath(&stmt);
+            continue;
+        }
+
+        // Sonstiger Operator (BT/ET/q/Q/cm/BMC/BDC/EMC/Farben/Zustand/Do/...):
+        if (!curPath.empty()) {
+            curPath.push_back(stmt);
+            pathUnsafe = true;
+        } else {
+            emitStmtVerbatim(stmt);
+        }
+
+        if (op == "BT") {
+            inText = true;
+        } else if (op == "ET") {
+            inText = false;
+        } else if (op == "q") {
+            if (ctmStack.size() >= kMaxCtmStackDepth) {
+                broken = true;
+            } else {
+                ctmStack.push_back(ctm);
+            }
+        } else if (op == "Q") {
+            if (ctmStack.empty()) {
+                broken = true;
+            } else {
+                ctm = ctmStack.back();
+                ctmStack.pop_back();
+            }
+        } else if (op == "cm") {
+            MinMat2D cmMat;
+            if (!minParseCmOperands(tokens, stmt, cmMat)) {
+                broken = true;
+            } else {
+                ctm = minMatMul(ctm, cmMat);
+                if (!minMatIsFinite(ctm)) { broken = true; }
+            }
+        }
+    }
+
+    // Offener Pfad am Stream-Ende bleibt immer unverändert.
+    flushPath(nullptr);
+    if (stmtStart < tokens.size()) {
+        emitRange(stmtStart, tokens.size());
+    }
+
+    if (didQuantize) {
+        tokens.swap(out);
+    }
+}
+
+/// Erweiterte Minify-Funktion mit optionaler Vektor-Koordinaten-Quantisierung.
+/// Bei `!qctx.enabled` identisch zu `minMinifyOne`.
+/// Bei `qctx.enabled` gibt sie true zurück, sobald sich der Strom ändert
+/// (entweder kürzer oder quantisiert) – das Strikt-Never-Grow prüft der
+/// Aufrufer auf komprimierten Bytes (bzw. Rohbytes bei unkomprimierten Strömen).
+bool minMinifyOneEx(std::string const& decoded,
+                    MinQuantContext const& qctx,
+                    std::string& out,
+                    bool& didQuantize,
+                    size_t* unquantizedSizeOut = nullptr)
+{
+    didQuantize = false;
+    MinParser parser(decoded);
+    std::vector<MinToken> tokens;
+    if (!parser.parseTokens(tokens, 0)) { return false; }
+
+    if (!qctx.enabled) {
+        minDropEmptySaveRestore(tokens);
+        std::string compact = minEmitTokens(tokens, decoded.size());
+        if (unquantizedSizeOut) { *unquantizedSizeOut = compact.size(); }
+        if (compact.size() >= decoded.size()) { return false; }
+        out.swap(compact);
+        return true;
+    }
+
+    if (unquantizedSizeOut) {
+        *unquantizedSizeOut = minSerializedSize(tokens);
+    }
+    minQuantizePathTokens(tokens, qctx, didQuantize);
+    minDropEmptySaveRestore(tokens);
+    std::string compact = minEmitTokens(tokens, decoded.size());
+    if (!didQuantize) {
+        if (compact.size() >= decoded.size()) { return false; }
+    } else if (compact == decoded) {
+        didQuantize = false;
+        return false;
+    }
+    out.swap(compact);
+    return true;
+}
+
+/// Liest ein optionales 6-Element-PDF-Matrix-Array (Default: Identität).
+bool minReadPdfMatrix(QPDFObjectHandle const& obj, MinMat2D& out)
+{
+    out = MinMat2D{};
+    if (obj.isNull()) { return true; }
+    if (!obj.isArray() || obj.getArrayNItems() != 6) { return false; }
+    double v[6];
+    for (int i = 0; i < 6; ++i) {
+        QPDFObjectHandle item = obj.getArrayItem(i);
+        if (!item.isNumber()) { return false; }
+        v[i] = item.getNumericValue();
+        if (!std::isfinite(v[i])) { return false; }
+    }
+    out = { v[0], v[1], v[2], v[3], v[4], v[5] };
+    return true;
+}
+
+/// Extrahiert alle `/Subtype /Form`-Einträge aus `/Resources /XObject`.
+void minCollectResourceForms(QPDFObjectHandle const& resources,
+                             std::map<std::string, QPDFObjectHandle>& out)
+{
+    if (!resources.isDictionary()) { return; }
+    QPDFObjectHandle xobjs = resources.getKey("/XObject");
+    if (!xobjs.isDictionary()) { return; }
+    for (auto const& key : xobjs.getKeys()) {
+        QPDFObjectHandle xo = xobjs.getKey(key);
+        if (!xo.isStream()) { continue; }
+        QPDFObjectHandle sub = dict_of(xo).getKey("/Subtype");
+        if (sub.isName() && sub.getName() == "/Form") {
+            out[key] = xo;
+        }
+    }
+}
+
+/// Markiert rekursiv alle Form-Streams, die in einem Dict/Array (z. B. /AP)
+/// vorkommen, als unsicher für Koordinaten-Quantisierung.
+void minMarkFormsInObjectUnsafe(QPDFObjectHandle const& obj,
+                                std::set<QPDFObjGen>& unsafeForms,
+                                int depth)
+{
+    if (depth > 6 || obj.isNull()) { return; }
+    if (obj.isStream()) {
+        QPDFObjectHandle sub = dict_of(obj).getKey("/Subtype");
+        if (sub.isName() && sub.getName() == "/Form") {
+            unsafeForms.insert(obj.getObjGen());
+        }
+        return;
+    }
+    if (obj.isDictionary()) {
+        for (auto const& key : obj.getKeys()) {
+            minMarkFormsInObjectUnsafe(obj.getKey(key), unsafeForms, depth + 1);
+        }
+        return;
+    }
+    if (obj.isArray()) {
+        for (auto const& item : obj.getArrayAsVector()) {
+            minMarkFormsInObjectUnsafe(item, unsafeForms, depth + 1);
+        }
+    }
+}
+
+struct MinDoCall {
+    std::string name;
+    MinMat2D ctm;
+    bool unsafe = false;
+};
+
+/// Schneller CTM/Do-Pre-Scan eines Content-Streams (für Mehr-Stream-Seiten und
+/// Seiten/Formen mit Form-XObjects). Nutzt denselben strengen `MinParser`.
+bool minScanStreamCtmAndDo(std::string const& decoded,
+                           MinMat2D& ctm,
+                           std::vector<MinMat2D>& stack,
+                           bool& inText,
+                           bool& inPath,
+                           bool& broken,
+                           std::vector<MinDoCall>& doCalls)
+{
+    MinParser parser(decoded);
+    std::vector<MinToken> tokens;
+    if (!parser.parseTokens(tokens, 0)) {
+        broken = true;
+        return false;
+    }
+    static constexpr size_t kMaxCtmStackDepth = 1024;
+    size_t stmtStart = 0;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i].type != MinTok::Op && tokens[i].type != MinTok::Inline) {
+            continue;
+        }
+        MinStmt stmt{ stmtStart, i };
+        stmtStart = i + 1;
+        if (tokens[i].type != MinTok::Op) { continue; }
+        std::string const& op = tokens[i].text;
+        if (minPathOpArity(op) >= 0) {
+            inPath = true;
+        } else if (minIsPaintOp(op)) {
+            inPath = false;
+        } else if (op == "BT") {
+            inText = true;
+        } else if (op == "ET") {
+            inText = false;
+        } else if (op == "q") {
+            if (stack.size() >= kMaxCtmStackDepth) {
+                broken = true;
+            } else {
+                stack.push_back(ctm);
+            }
+        } else if (op == "Q") {
+            if (stack.empty()) {
+                broken = true;
+            } else {
+                ctm = stack.back();
+                stack.pop_back();
+            }
+        } else if (op == "cm") {
+            MinMat2D cmMat;
+            if (!minParseCmOperands(tokens, stmt, cmMat)) {
+                broken = true;
+            } else {
+                ctm = minMatMul(ctm, cmMat);
+                if (!minMatIsFinite(ctm)) { broken = true; }
+            }
+        } else if (op == "Do") {
+            std::string targetName;
+            for (size_t k = stmt.opIdx; k > stmt.startIdx; --k) {
+                if (tokens[k - 1].type == MinTok::Comment) { continue; }
+                if (tokens[k - 1].type == MinTok::Name) {
+                    targetName = tokens[k - 1].text;
+                }
+                break;
+            }
+            if (!targetName.empty()) {
+                doCalls.push_back({ targetName, ctm, broken || inText });
+            }
+        }
+    }
+    return !broken;
+}
+
+/// Analysiert Seiten-/UserUnit, Mehr-Stream-CTMs und konservative
+/// Form-XObject-Aufruf-Spektralnorm-Grenzen für die Vektor-Quantisierung.
+void minBuildQuantContexts(QPDF& qpdf,
+                           std::map<QPDFObjGen, QPDFObjectHandle> const& formStreams,
+                           size_t streamCap,
+                           std::map<QPDFObjGen, MinQuantContext>& contexts)
+{
+    std::set<QPDFObjGen> unsafeForms;
+
+    // Schritt 1: Formen in /AP, /SMask, /Pattern, /CharProcs, /AcroForm /DR
+    // sind nicht über normale Seiten-CTMs gebunden → konservativ ausschließen.
+    for (auto& obj : qpdf.getAllObjects()) {
+        try {
+            if (!obj.isDictionary() && !obj.isStream()) { continue; }
+            QPDFObjectHandle d = obj.isStream() ? obj.getDict() : obj;
+            if (d.hasKey("/AP")) {
+                minMarkFormsInObjectUnsafe(d.getKey("/AP"), unsafeForms, 0);
+            }
+            if (d.hasKey("/SMask")) {
+                QPDFObjectHandle sm = d.getKey("/SMask");
+                if (sm.isDictionary() && sm.hasKey("/G")) {
+                    minMarkFormsInObjectUnsafe(sm.getKey("/G"), unsafeForms, 0);
+                }
+            }
+            if (d.hasKey("/PatternType")
+                || (d.getKey("/Type").isName()
+                    && d.getKey("/Type").getName() == "/Pattern")) {
+                std::map<std::string, QPDFObjectHandle> pf;
+                minCollectResourceForms(d.getKey("/Resources"), pf);
+                for (auto const& kv : pf) {
+                    unsafeForms.insert(kv.second.getObjGen());
+                }
+            }
+            if (d.hasKey("/CharProcs")) {
+                std::map<std::string, QPDFObjectHandle> cf;
+                minCollectResourceForms(d.getKey("/Resources"), cf);
+                for (auto const& kv : cf) {
+                    unsafeForms.insert(kv.second.getObjGen());
+                }
+            }
+            if (d.hasKey("/AcroForm")) {
+                QPDFObjectHandle af = d.getKey("/AcroForm");
+                if (af.isDictionary() && af.hasKey("/DR")) {
+                    std::map<std::string, QPDFObjectHandle> drf;
+                    minCollectResourceForms(af.getKey("/DR"), drf);
+                    for (auto const& kv : drf) {
+                        unsafeForms.insert(kv.second.getObjGen());
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    auto markAllFormsUnsafe = [&](std::map<std::string, QPDFObjectHandle> const& forms) {
+        for (auto const& kv : forms) {
+            unsafeForms.insert(kv.second.getObjGen());
+        }
+    };
+
+    // Schritt 2: Seiten durchlaufen – UserUnit, Mehr-Stream-CTMs, Page->Form-Kanten.
+    std::set<QPDFObjGen> disabledPageStreams;
+    std::map<QPDFObjGen, double> formRootBounds;
+
+    for (auto& page : qpdf.getAllPages()) {
+        try {
+            double userUnit = 1.0;
+            bool pageUnitOk = true;
+            if (page.hasKey("/UserUnit")) {
+                QPDFObjectHandle uu = page.getKey("/UserUnit");
+                if (uu.isNumber()) {
+                    userUnit = uu.getNumericValue();
+                    if (!std::isfinite(userUnit) || userUnit <= 0.0) {
+                        pageUnitOk = false;
+                    }
+                } else {
+                    pageUnitOk = false;
+                }
+            }
+
+            std::vector<QPDFObjectHandle> pageStreams = font5_page_contents(page);
+            if (pageStreams.empty()) { continue; }
+
+            QPDFObjectHandle res = font5_inherited_resources(page);
+            std::map<std::string, QPDFObjectHandle> pageForms;
+            minCollectResourceForms(res, pageForms);
+
+            if (!pageUnitOk) {
+                for (auto const& s : pageStreams) {
+                    disabledPageStreams.insert(s.getObjGen());
+                }
+                markAllFormsUnsafe(pageForms);
+                continue;
+            }
+
+            // Fast-Path: genau 1 Seitenstream und keine Form-XObjects → kein Pre-Scan!
+            if (pageStreams.size() == 1 && pageForms.empty()) {
+                QPDFObjGen og = pageStreams[0].getObjGen();
+                if (disabledPageStreams.count(og)) { continue; }
+                auto it = contexts.find(og);
+                if (it == contexts.end()) {
+                    MinQuantContext ctx;
+                    ctx.enabled = true;
+                    ctx.outerScale = userUnit;
+                    contexts.emplace(og, std::move(ctx));
+                } else if (minMatIsIdentity(it->second.initialCTM)
+                           && it->second.initialStack.empty()
+                           && !it->second.initialInText) {
+                    it->second.outerScale = std::max(it->second.outerScale, userUnit);
+                } else {
+                    disabledPageStreams.insert(og);
+                    contexts.erase(it);
+                }
+                continue;
+            }
+
+            // Mehr-Stream-Seite oder Seite mit Form-XObjects: CTM & Do scannen.
+            MinMat2D ctm{};
+            std::vector<MinMat2D> stack;
+            bool inText = false;
+            bool inPath = false;
+            bool broken = false;
+
+            for (auto const& s : pageStreams) {
+                QPDFObjGen og = s.getObjGen();
+                if (broken || inPath) {
+                    disabledPageStreams.insert(og);
+                    contexts.erase(og);
+                    markAllFormsUnsafe(pageForms);
+                    continue;
+                }
+
+                // Kontext für diesen Seitenstream eintragen.
+                if (!disabledPageStreams.count(og)) {
+                    auto it = contexts.find(og);
+                    if (it == contexts.end()) {
+                        MinQuantContext ctx;
+                        ctx.enabled = true;
+                        ctx.outerScale = userUnit;
+                        ctx.initialCTM = ctm;
+                        ctx.initialStack = stack;
+                        ctx.initialInText = inText;
+                        contexts.emplace(og, std::move(ctx));
+                    } else if (minMatIsIdentity(ctm) && stack.empty() && !inText
+                               && minMatIsIdentity(it->second.initialCTM)
+                               && it->second.initialStack.empty()
+                               && !it->second.initialInText) {
+                        it->second.outerScale = std::max(it->second.outerScale, userUnit);
+                    } else {
+                        // Geteilter Seitenstream mit abweichendem Start-CTM → nicht quantisieren.
+                        disabledPageStreams.insert(og);
+                        contexts.erase(it);
+                    }
+                }
+
+                // Nur für Folgestreams oder Form-XObjects müssen wir diesen Stream vorab scannen.
+                bool needScan = (pageStreams.size() > 1) || !pageForms.empty();
+                if (!needScan) { continue; }
+
+                std::string decoded;
+                if (!font6_content_stream_bytes(s, decoded)
+                    || decoded.size() > streamCap) {
+                    broken = true;
+                    markAllFormsUnsafe(pageForms);
+                    continue;
+                }
+
+                std::vector<MinDoCall> doCalls;
+                if (!minScanStreamCtmAndDo(decoded, ctm, stack, inText, inPath,
+                                           broken, doCalls)) {
+                    markAllFormsUnsafe(pageForms);
+                }
+                for (auto const& call : doCalls) {
+                    auto fit = pageForms.find(call.name);
+                    if (fit == pageForms.end()) { continue; }
+                    QPDFObjGen fog = fit->second.getObjGen();
+                    if (call.unsafe) {
+                        unsafeForms.insert(fog);
+                        continue;
+                    }
+                    MinMat2D formMat;
+                    if (!minReadPdfMatrix(dict_of(fit->second).getKey("/Matrix"), formMat)) {
+                        unsafeForms.insert(fog);
+                        continue;
+                    }
+                    MinMat2D combined = minMatMul(call.ctm, formMat);
+                    double edgeNorm = minMatIsFinite(combined)
+                        ? minMatSpectralNorm(combined) : 0.0;
+                    double totalScale = userUnit * edgeNorm;
+                    if (!std::isfinite(totalScale) || totalScale <= 0.0) {
+                        unsafeForms.insert(fog);
+                        continue;
+                    }
+                    auto& cur = formRootBounds[fog];
+                    if (totalScale > cur) { cur = totalScale; }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    // Schritt 3: Konservative Form-XObject-Propagierung über verschachtelte Do-Kanten.
+    struct FormEdge {
+        QPDFObjGen child;
+        double edgeNorm;
+    };
+    std::map<QPDFObjGen, std::vector<FormEdge>> formEdges;
+    std::set<QPDFObjGen> scannedForms;
+    std::vector<QPDFObjGen> queue;
+    for (auto const& kv : formRootBounds) {
+        if (!unsafeForms.count(kv.first)) {
+            queue.push_back(kv.first);
+        }
+    }
+
+    while (!queue.empty()) {
+        QPDFObjGen fog = queue.back();
+        queue.pop_back();
+        if (!scannedForms.insert(fog).second) { continue; }
+        if (unsafeForms.count(fog)) { continue; }
+        auto fit = formStreams.find(fog);
+        if (fit == formStreams.end()) { continue; }
+
+        QPDFObjectHandle fdict = dict_of(fit->second);
+        bool hasOwnResources = fdict.hasKey("/Resources");
+        std::map<std::string, QPDFObjectHandle> childForms;
+        if (hasOwnResources) {
+            minCollectResourceForms(fdict.getKey("/Resources"), childForms);
+        }
+        // Formen ohne Kind-Formen und mit eigenem /Resources (oder ohne Do) brauchen
+        // keinen Kind-Edge-Scan, außer wenn /Resources fehlt (könnte geerbte Formen rufen).
+        if (childForms.empty() && hasOwnResources) { continue; }
+
+        std::string decoded;
+        if (!font6_content_stream_bytes(fit->second, decoded)
+            || decoded.size() > streamCap) {
+            markAllFormsUnsafe(childForms);
+            continue;
+        }
+        MinMat2D ctm{};
+        std::vector<MinMat2D> stack;
+        bool inText = false;
+        bool inPath = false;
+        bool broken = false;
+        std::vector<MinDoCall> doCalls;
+        if (!minScanStreamCtmAndDo(decoded, ctm, stack, inText, inPath,
+                                   broken, doCalls)) {
+            markAllFormsUnsafe(childForms);
+        }
+        if (!hasOwnResources && !doCalls.empty()) {
+            // Form ohne /Resources führt Do aus – vererbte Ziele sind unbekannt.
+            // Sicherheitsnetz: alle Formen dieser Runde als unsicher markieren.
+            for (auto const& fkv : formStreams) {
+                unsafeForms.insert(fkv.first);
+            }
+            break;
+        }
+        auto& edges = formEdges[fog];
+        for (auto const& call : doCalls) {
+            auto cit = childForms.find(call.name);
+            if (cit == childForms.end()) { continue; }
+            QPDFObjGen cog = cit->second.getObjGen();
+            if (call.unsafe) {
+                unsafeForms.insert(cog);
+                continue;
+            }
+            MinMat2D childMat;
+            if (!minReadPdfMatrix(dict_of(cit->second).getKey("/Matrix"), childMat)) {
+                unsafeForms.insert(cog);
+                continue;
+            }
+            MinMat2D combined = minMatMul(call.ctm, childMat);
+            double edgeNorm = minMatIsFinite(combined)
+                ? minMatSpectralNorm(combined) : 0.0;
+            if (!std::isfinite(edgeNorm) || edgeNorm <= 0.0) {
+                unsafeForms.insert(cog);
+                continue;
+            }
+            edges.push_back({ cog, edgeNorm });
+            if (!scannedForms.count(cog) && !unsafeForms.count(cog)) {
+                queue.push_back(cog);
+            }
+        }
+    }
+
+    // Transitiv alle Kinder unsicherer Formen ebenfalls als unsicher markieren.
+    {
+        std::vector<QPDFObjGen> uq(unsafeForms.begin(), unsafeForms.end());
+        while (!uq.empty()) {
+            QPDFObjGen u = uq.back();
+            uq.pop_back();
+            auto fit = formStreams.find(u);
+            if (fit == formStreams.end()) { continue; }
+            std::map<std::string, QPDFObjectHandle> cf;
+            minCollectResourceForms(dict_of(fit->second).getKey("/Resources"), cf);
+            for (auto const& kv : cf) {
+                if (unsafeForms.insert(kv.second.getObjGen()).second) {
+                    uq.push_back(kv.second.getObjGen());
+                }
+            }
+        }
+    }
+
+    // DFS mit Zyklus- & Tiefenerkennung: konservatives Maximum über alle Aufrufpfade.
+    std::map<QPDFObjGen, double> formBounds;
+    std::set<QPDFObjGen> visiting;
+    std::function<void(QPDFObjGen, double, int)> propagate =
+        [&](QPDFObjGen node, double scale, int depth) {
+            if (unsafeForms.count(node)) { return; }
+            if (depth > 32 || visiting.count(node)
+                || !std::isfinite(scale) || scale <= 0.0) {
+                unsafeForms.insert(node);
+                return;
+            }
+            auto it = formBounds.find(node);
+            if (it != formBounds.end() && scale <= it->second) {
+                return; // Bereits mit >= dieser Schranke propagiert.
+            }
+            formBounds[node] = scale;
+            visiting.insert(node);
+            auto eit = formEdges.find(node);
+            if (eit != formEdges.end()) {
+                for (auto const& e : eit->second) {
+                    propagate(e.child, scale * e.edgeNorm, depth + 1);
+                }
+            }
+            visiting.erase(node);
+        };
+
+    for (auto const& kv : formRootBounds) {
+        propagate(kv.first, kv.second, 0);
+    }
+
+    for (auto const& kv : formBounds) {
+        if (unsafeForms.count(kv.first)) { continue; }
+        if (!std::isfinite(kv.second) || kv.second <= 0.0) { continue; }
+        MinQuantContext ctx;
+        ctx.enabled = true;
+        ctx.outerScale = kv.second;
+        contexts[kv.first] = std::move(ctx);
+    }
 }
 
 } // namespace
 
 /// Größen-Cap pro Stream (dekodiert): Darüber lohnt kein Halten im Speicher.
 long const minContentStreamCapBytes = 8 * 1024 * 1024;
+/// Erweitertes serielles Cap für Vektor-Quantisierung (z. B. 20-MB-Kartenstrom in statab).
+size_t const minVectorQuantStreamCapBytes = 32 * 1024 * 1024;
 
 namespace {
 
@@ -12309,11 +13426,116 @@ struct ContentEncodeJob {
     QPDFObjectHandle filter;
     QPDFObjectHandle decodeParms;
     long long before = 0;
+    MinQuantContext quantCtx;
     std::string input;       // unveränderliche dekodierte Bytes für Worker
     std::string packed;
     bool changed = false;
     bool packedOk = false;
 };
+
+bool minZlibCompress9(std::string const& plain, std::string& out)
+{
+    if (plain.empty()) { return false; }
+    uLong bound = compressBound(static_cast<uLong>(plain.size()));
+    std::string tmp;
+    tmp.resize(static_cast<size_t>(bound));
+    uLong destLen = bound;
+    if (compress2(reinterpret_cast<Bytef*>(&tmp[0]), &destLen,
+                  reinterpret_cast<Bytef const*>(plain.data()),
+                  static_cast<uLong>(plain.size()),
+                  Z_BEST_COMPRESSION) != Z_OK) {
+        return false;
+    }
+    tmp.resize(static_cast<size_t>(destLen));
+    out.swap(tmp);
+    return true;
+}
+
+/// Führt Minify (+ optional Vektor-Quantisierung) und Flate-Packing mit
+/// striktem Never-Grow auf komprimierten Bytes (sowohl gegen Original als auch
+/// gegen unquantisiertes Minify) für einen Job aus.
+void processContentEncodeJob(ContentEncodeJob& job, ContentFlatePacker& packer)
+{
+    std::string minified;
+    bool didQuantize = false;
+    size_t unqLen = 0;
+    if (!minMinifyOneEx(job.input, job.quantCtx, minified, didQuantize, &unqLen)) {
+        job.changed = false;
+        std::string().swap(job.input);
+        return;
+    }
+
+    std::string packedQ;
+    bool packedQOk = packer.pack(minified, packedQ);
+
+    if (didQuantize) {
+        bool checkUnq = (job.input.size() <= 4096)
+            || (minified.size() * 100 >= unqLen * 98)
+            || !packedQOk
+            || (static_cast<long long>(packedQ.size()) >= job.before);
+        if (checkUnq) {
+            std::string unq;
+            std::string packedU;
+            bool packedUOk = false;
+            if (minMinifyOne(job.input, unq)) {
+                packedUOk = packer.pack(unq, packedU);
+            }
+            if (packedQOk
+                && static_cast<long long>(packedQ.size()) < job.before
+                && (!packedUOk || packedQ.size() < packedU.size())) {
+                job.changed = true;
+                job.packedOk = true;
+                job.packed.swap(packedQ);
+                std::string().swap(job.input);
+                return;
+            }
+            if (packedUOk
+                && static_cast<long long>(packedU.size()) < job.before) {
+                job.changed = true;
+                job.packedOk = true;
+                job.packed.swap(packedU);
+                std::string().swap(job.input);
+                return;
+            }
+            if (!packedQOk && !packedUOk) {
+                // Fallback auf zlib-9 im Main-Thread (selten).
+                if (!unq.empty()) {
+                    job.changed = true;
+                    job.packedOk = false;
+                    job.input.swap(unq);
+                    return;
+                }
+            }
+            job.changed = false;
+            job.packedOk = false;
+            std::string().swap(job.input);
+            return;
+        }
+        // Großer Stream (>64 KB) mit >5 % dekodierter Ersparnis & packedQ < before:
+        job.changed = true;
+        job.packedOk = true;
+        job.packed.swap(packedQ);
+        std::string().swap(job.input);
+        return;
+    }
+
+    // Verlustfreier Pfad (keine Quantisierung geändert):
+    if (packedQOk) {
+        if (static_cast<long long>(packedQ.size()) < job.before) {
+            job.changed = true;
+            job.packedOk = true;
+            job.packed.swap(packedQ);
+        } else {
+            job.changed = false;
+            job.packedOk = false;
+        }
+        std::string().swap(job.input);
+    } else {
+        job.changed = true;
+        job.packedOk = false;
+        job.input.swap(minified);
+    }
+}
 
 /// Begrenzter Worker-Pool für einen `pdfcore_minify_content_streams`-Aufruf.
 /// Hält je Worker genau einen Compressor über mehrere Batches und fährt beim
@@ -12345,20 +13567,11 @@ class ContentFlatePool {
             if (k >= n) { break; }
             auto& job = jobs[order[k]];
             try {
-                std::string minified;
-                if (!minMinifyOne(job.input, minified)) {
-                    job.changed = false;
-                    std::string().swap(job.input);
-                    continue;
-                }
-                job.changed = true;
-                job.input.swap(minified);
-                if (packer.pack(job.input, job.packed)) {
-                    job.packedOk = true;
-                    std::string().swap(job.input);
-                }
+                processContentEncodeJob(job, packer);
             } catch (...) {
+                job.changed = false;
                 job.packedOk = false;
+                std::string().swap(job.input);
             }
         }
     }
@@ -12421,10 +13634,7 @@ public:
 
     unsigned workerCount() const { return static_cast<unsigned>(workers_.size() + 1); }
 
-    bool packSerial(std::string const& plain, std::string& packed)
-    {
-        return mainPacker_.pack(plain, packed);
-    }
+    ContentFlatePacker& mainPacker() { return mainPacker_; }
 
     void runBatch(std::vector<ContentEncodeJob>& jobs,
                   std::vector<size_t> const& order,
@@ -12464,20 +13674,11 @@ void applyLegacyFlateFallback(QPDFObjectHandle& stream,
                               int& count,
                               long long& saved)
 {
-    uLong bound = compressBound(static_cast<uLong>(minified.size()));
     std::string packed;
-    packed.resize(static_cast<size_t>(bound));
-    uLong destLen = bound;
-    if (compress2(reinterpret_cast<Bytef*>(&packed[0]), &destLen,
-                  reinterpret_cast<Bytef const*>(minified.data()),
-                  static_cast<uLong>(minified.size()),
-                  Z_BEST_COMPRESSION) != Z_OK) {
-        return;
-    }
-    packed.resize(static_cast<size_t>(destLen));
-    stream.replaceStreamData(packed, filter, decodeParms);
+    if (!minZlibCompress9(minified, packed)) { return; }
     long long after = static_cast<long long>(packed.size());
     if (after < before) {
+        stream.replaceStreamData(packed, filter, decodeParms);
         saved += before - after;
         ++count;
     }
@@ -12490,8 +13691,8 @@ int pdfcore_minify_content_streams(pdfcore_document_t *doc,
                                    long long *bytesSavedEstimate)
 {
     PDFCORE_GUARD_BEGIN
-    return pdfcore_minify_content_streams_cancellable(
-        doc, 0, nullptr, nullptr, streamsMinified, bytesSavedEstimate);
+    return pdfcore_minify_content_streams_v2(
+        doc, 0, 0, nullptr, nullptr, streamsMinified, bytesSavedEstimate);
     PDFCORE_GUARD_END(-1)
 }
 
@@ -12501,8 +13702,8 @@ int pdfcore_minify_content_streams_ex(pdfcore_document_t *doc,
                                       long long *bytesSavedEstimate)
 {
     PDFCORE_GUARD_BEGIN
-    return pdfcore_minify_content_streams_cancellable(
-        doc, writer_takes_encoded, nullptr, nullptr,
+    return pdfcore_minify_content_streams_v2(
+        doc, writer_takes_encoded, 0, nullptr, nullptr,
         streamsMinified, bytesSavedEstimate);
     PDFCORE_GUARD_END(-1)
 }
@@ -12516,12 +13717,33 @@ int pdfcore_minify_content_streams_cancellable(
     long long *bytesSavedEstimate)
 {
     PDFCORE_GUARD_BEGIN
+    return pdfcore_minify_content_streams_v2(
+        doc, writer_takes_encoded, 0, should_continue, context,
+        streamsMinified, bytesSavedEstimate);
+    PDFCORE_GUARD_END(-1)
+}
+
+int pdfcore_minify_content_streams_v2(
+    pdfcore_document_t *doc,
+    int writer_takes_encoded,
+    int quantize_vectors,
+    int (*should_continue)(void *context),
+    void *context,
+    int *streamsMinified,
+    long long *bytesSavedEstimate)
+{
+    PDFCORE_GUARD_BEGIN
     if (!doc) { return -1; }
     if (streamsMinified) { *streamsMinified = 0; }
     if (bytesSavedEstimate) { *bytesSavedEstimate = 0; }
     try {
         ContentFlateCancelCheck cancel{should_continue, context};
         if (cancel.isCancelled()) { return PDFCORE_ERR_CANCELLED; }
+
+        bool const doQuant = (quantize_vectors != 0);
+        size_t const streamCap = doQuant
+            ? minVectorQuantStreamCapBytes
+            : static_cast<size_t>(minContentStreamCapBytes);
 
         // Ziele: Seiten-/Contents + Form-XObjects (Tiling-Patterns bewusst
         // ausgenommen – selten, eigene Semantik, eigener Pass).
@@ -12533,6 +13755,7 @@ int pdfcore_minify_content_streams_cancellable(
         };
         std::vector<Target> targets;
         std::set<QPDFObjGen> seen;
+        std::map<QPDFObjGen, QPDFObjectHandle> formStreams;
         for (auto const& og : pageContents) {
             QPDFObjectHandle obj =
                 doc->qpdf.getObjectByObjGen(og);
@@ -12547,19 +13770,28 @@ int pdfcore_minify_content_streams_cancellable(
             if (!(sub.isName() && sub.getName() == "/Form")) {
                 continue;
             }
+            formStreams[obj.getObjGen()] = obj;
             if (seen.insert(obj.getObjGen()).second) {
                 targets.push_back({ obj });
             }
         }
 
+        // CTM-/UserUnit-/Form-Skalenanalyse nur bei aktivierter Quantisierung.
+        std::map<QPDFObjGen, MinQuantContext> quantContexts;
+        if (doQuant) {
+            minBuildQuantContexts(doc->qpdf, formStreams, streamCap, quantContexts);
+            if (cancel.isCancelled()) { return PDFCORE_ERR_CANCELLED; }
+        }
+
         // Paket B: Vorab kodieren nur, wenn der Aufrufer zusichert, dass der
         // finale Write diese Bytes übernehmen darf (Single-Write ohne
         // Linearisierung). Verschlüsselte Eingaben und ein Writer mit Zopfli
-        // (QPDF_ZOPFLI) bleiben auf dem etablierten Weg.
+        // (QPDF_ZOPFLI) bleiben ohne setFilterOnWrite(false), nutzen aber
+        // denselben parallelen libdeflate-Pool (Level 6) für schnelles Never-Grow.
         bool const preEncode = writer_takes_encoded != 0
             && !doc->qpdf.isEncrypted() && !Pl_Flate::zopfli_enabled();
 
-        int const level = kContentFlateLevel;
+        int const level = preEncode ? kContentFlateLevel : 6;
         size_t const memBudget = contentFlateParallelBudgetBytes();
         unsigned const pcores = contentFlatePCoreCount();
         size_t const encState = contentFlateEncoderStateBytes(level);
@@ -12598,12 +13830,17 @@ int pdfcore_minify_content_streams_cancellable(
             if (!job.changed) { return; }
             if (job.packedOk) {
                 long long after = static_cast<long long>(job.packed.size());
-                job.stream.replaceStreamData(
-                    job.packed,
-                    QPDFObjectHandle::newName("/FlateDecode"),
-                    QPDFObjectHandle::newNull());
-                job.stream.setFilterOnWrite(false);
                 if (after < job.before) {
+                    if (preEncode) {
+                        job.stream.replaceStreamData(
+                            job.packed,
+                            QPDFObjectHandle::newName("/FlateDecode"),
+                            QPDFObjectHandle::newNull());
+                        job.stream.setFilterOnWrite(false);
+                    } else {
+                        job.stream.replaceStreamData(
+                            job.packed, job.filter, job.decodeParms);
+                    }
                     saved += job.before - after;
                     ++count;
                 }
@@ -12645,23 +13882,12 @@ int pdfcore_minify_content_streams_cancellable(
                 });
                 pool->runBatch(batch, order, &cancel);
             } else {
+                ContentFlatePacker& packer = pool
+                    ? pool->mainPacker()
+                    : ensureSerialPacker();
                 for (auto& job : batch) {
                     if (cancel.isCancelled()) { break; }
-                    std::string minified;
-                    if (!minMinifyOne(job.input, minified)) {
-                        job.changed = false;
-                        std::string().swap(job.input);
-                        continue;
-                    }
-                    job.changed = true;
-                    job.input.swap(minified);
-                    bool ok = pool
-                        ? pool->packSerial(job.input, job.packed)
-                        : ensureSerialPacker().pack(job.input, job.packed);
-                    if (ok) {
-                        job.packedOk = true;
-                        std::string().swap(job.input);
-                    }
+                    processContentEncodeJob(job, packer);
                 }
             }
             if (cancel.isCancelled()) {
@@ -12707,30 +13933,42 @@ int pdfcore_minify_content_streams_cancellable(
 
             std::string decoded;
             if (!font6_content_stream_bytes(stream, decoded)) { continue; }
-            if (decoded.empty()
-                || decoded.size()
-                       > static_cast<size_t>(minContentStreamCapBytes)) {
+            if (decoded.empty() || decoded.size() > streamCap) {
                 continue;
             }
 
-            if (plain || !preEncode) {
+            MinQuantContext qctx;
+            if (doQuant) {
+                auto qit = quantContexts.find(stream.getObjGen());
+                if (qit != quantContexts.end()) {
+                    qctx = qit->second;
+                }
+            }
+
+            if (plain) {
                 std::string minified;
-                if (!minMinifyOne(decoded, minified)) { continue; }
+                bool didQuantize = false;
+                size_t unqLen = 0;
+                if (!minMinifyOneEx(decoded, qctx, minified, didQuantize, &unqLen)) {
+                    continue;
+                }
                 std::shared_ptr<Buffer> rawBuf = stream.getRawStreamData();
                 long long before =
                     rawBuf ? static_cast<long long>(rawBuf->getSize()) : 0;
-                if (plain) {
+                if (didQuantize && minified.size() >= unqLen) {
+                    std::string unq;
+                    if (minMinifyOne(decoded, unq)) {
+                        minified.swap(unq);
+                    } else {
+                        continue;
+                    }
+                }
+                long long after = static_cast<long long>(minified.size());
+                if (after < before) {
                     stream.replaceStreamData(minified, filter,
                                              dict.getKey("/DecodeParms"));
-                    long long after = static_cast<long long>(minified.size());
-                    if (after < before) {
-                        saved += before - after;
-                        ++count;
-                    }
-                } else {
-                    applyLegacyFlateFallback(stream, filter,
-                                             dict.getKey("/DecodeParms"),
-                                             minified, before, count, saved);
+                    saved += before - after;
+                    ++count;
                 }
                 continue;
             }
@@ -12751,28 +13989,18 @@ int pdfcore_minify_content_streams_cancellable(
                 // Flush pending input before allocating serial scratch space.
                 if (!flushBatch()) { return PDFCORE_ERR_CANCELLED; }
                 // Großer Einzelstrom (oder serieller Pfad): direkt seriell.
-                std::string minified;
-                if (!minMinifyOne(decoded, minified)) { continue; }
-                std::string packed;
-                bool ok = pool
-                    ? pool->packSerial(minified, packed)
-                    : ensureSerialPacker().pack(minified, packed);
-                if (ok) {
-                    long long after = static_cast<long long>(packed.size());
-                    stream.replaceStreamData(
-                        packed,
-                        QPDFObjectHandle::newName("/FlateDecode"),
-                        QPDFObjectHandle::newNull());
-                    stream.setFilterOnWrite(false);
-                    if (after < before) {
-                        saved += before - after;
-                        ++count;
-                    }
-                } else {
-                    applyLegacyFlateFallback(stream, filter,
-                                             dict.getKey("/DecodeParms"),
-                                             minified, before, count, saved);
-                }
+                ContentEncodeJob job;
+                job.stream = stream;
+                job.filter = filter;
+                job.decodeParms = dict.getKey("/DecodeParms");
+                job.before = before;
+                job.quantCtx = std::move(qctx);
+                job.input.swap(decoded);
+                ContentFlatePacker& packer = pool
+                    ? pool->mainPacker()
+                    : ensureSerialPacker();
+                processContentEncodeJob(job, packer);
+                commitJob(job);
                 continue;
             }
 
@@ -12788,6 +14016,7 @@ int pdfcore_minify_content_streams_cancellable(
             job.filter = filter;
             job.decodeParms = dict.getKey("/DecodeParms");
             job.before = before;
+            job.quantCtx = std::move(qctx);
             job.input.swap(decoded);
             batchDataBytes += itemDataBytes;
             batchInputBytes += inBytes;
