@@ -114,7 +114,7 @@ import PDFKit
     /// Vierkanaligkeit, und die Ausgabepixel sind der RESAMPLETE Eingabe-
     /// Raster (dieselbe Herleitung wie in Planner/Executor).
     @Test(.hangGuard) func flateCmykWirdImEigenenFarbraumVerkleinert() throws {
-        let url = try PDFFixtures.cmykPhotoPDF()
+        let url = try PDFFixtures.cmykPhotoPDF(pixelWidth: 3000)
         defer { try? FileManager.default.removeItem(at: url) }
 
         let planned = try CompressionPipeline.plan(inputURL: url, options: CompressionOptions(image: .quality))

@@ -464,16 +464,16 @@ import Foundation
 
     // MARK: CMYK (§9.8)
 
-    @Test(.hangGuard) func cmykVerlustfreiImSmartPfad() throws {
-        let url = try PDFFixtures.cmykPhotoPDF(pixelWidth: 2000)
+    @Test(.hangGuard) func cmykFlateBleibtImQualitaetPfadVerlustfrei() throws {
+        let url = try PDFFixtures.cmykPhotoPDF(pixelWidth: 3000)
         defer { try? FileManager.default.removeItem(at: url) }
         let planned = try CompressionPipeline.plan(inputURL: url,
-                                                   options: Self.candidateOptions())
+                                                   options: Self.candidateOptions(CompressionOptions(image: .quality)))
         let set = try #require(planned.plan.candidateSets.first)
         let kinds = set.candidates.map(\.kind)
         #expect(kinds.contains { if case .flate = $0 { return true }; return false })
         #expect(!kinds.contains { if case .cmykJPEG = $0 { return true }; return false },
-                "Smart bleibt verlustfrei – kein YCCK-Kandidat")
+                "Qualität bleibt verlustfrei – kein neuer YCCK-Kandidat")
     }
 
     @Test(.hangGuard) func cmykVerlustbehaftetImQualityPfad() throws {
