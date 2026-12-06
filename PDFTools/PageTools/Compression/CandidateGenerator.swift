@@ -84,14 +84,20 @@ enum BracketedJPEGSearch {
 
     /// Fährt die Suche mit einem INJIZIERTEN Evaluierer – Testseam für
     /// deterministische (auch nicht-monotone) Metrikverläufe.
-    static func run(policy: Policy,
+    static func run(policy: Policy, preferMidpoint: Bool = false,
                     evaluate: (Double) -> JPEGSearchRung?) -> [JPEGSearchRung] {
         var measured: [JPEGSearchRung] = []
         var evaluations = 0
+        let evaluationLimit = maxEvaluations
+        var attempted = Set<UInt64>()
 
         func evaluateCounted(_ q: Double) -> JPEGSearchRung? {
-            guard evaluations < maxEvaluations else { return nil }
+            if attempted.contains(q.bitPattern) {
+                return measured.first { $0.quality == q }
+            }
+            guard evaluations < evaluationLimit else { return nil }
             guard let rung = evaluate(q) else { return nil }  // Encode-Fehler
+            attempted.insert(q.bitPattern)
             evaluations += 1
             measured.append(rung)
             return rung
@@ -106,10 +112,61 @@ enum BracketedJPEGSearch {
             let qLow = min(low, high)
             let qHigh = max(low, high)
 
-            // 1./2. qHigh kodieren – hält es das Gate nicht, entsteht für
-            // diese Auflösung kein verlustbehafteter Kandidat (§9.3).
-            guard let highRung = evaluateCounted(qHigh), highRung.passed else {
-                return measured
+            if preferMidpoint, qHigh - qLow > minimumInterval {
+                let midpoint = (qLow + qHigh) / 2
+                let seed = evaluateCounted(midpoint)
+                if let seed, seed.passed,
+                   (seed.perceptualScore ?? 0) <= PerceptualScore.catastrophicLimit {
+                    // Anchor quality passed safely: qHigh cannot improve the
+                    // normal size frontier. Search [qLow, midpoint] with the
+                    // same grid points as the original search (0.675, 0.7125),
+                    // checking qLow if the lower half passes.
+                    var lower = qLow
+                    var upper = midpoint
+                    let firstLowerMid = (lower + upper) / 2
+                    if (upper - lower) > minimumInterval,
+                       let r1 = evaluateCounted(firstLowerMid) {
+                        if r1.passed {
+                            upper = firstLowerMid
+                            if evaluateCounted(qLow)?.passed == true { return measured }
+                            while evaluations < evaluationLimit,
+                                  (upper - lower) > minimumInterval {
+                                let mid = (lower + upper) / 2
+                                guard let midRung = evaluateCounted(mid) else { break }
+                                if midRung.passed { upper = mid } else { lower = mid }
+                            }
+                        } else {
+                            lower = firstLowerMid
+                            if (upper - lower) > minimumInterval {
+                                _ = evaluateCounted((lower + upper) / 2)
+                            }
+                        }
+                    }
+                    return measured
+                }
+
+                // Seed failed or was perceptually unsafe: fall back to qHigh.
+                guard let highRung = evaluateCounted(qHigh), highRung.passed else {
+                    return measured
+                }
+                if let seed, !seed.passed {
+                    // Midpoint already failed the gate; bisect [midpoint, qHigh].
+                    var lower = midpoint
+                    var upper = qHigh
+                    while evaluations < evaluationLimit,
+                          (upper - lower) > minimumInterval {
+                        let mid = (lower + upper) / 2
+                        guard let midRung = evaluateCounted(mid) else { break }
+                        if midRung.passed { upper = mid } else { lower = mid }
+                    }
+                    return measured
+                }
+            } else {
+                // 1./2. qHigh kodieren – hält es das Gate nicht, entsteht für
+                // diese Auflösung kein verlustbehafteter Kandidat (§9.3).
+                guard let highRung = evaluateCounted(qHigh), highRung.passed else {
+                    return measured
+                }
             }
             guard qHigh > qLow else { return measured }
 
@@ -119,7 +176,7 @@ enum BracketedJPEGSearch {
             // 5.–7. Intervall halbieren; Stopp bei Δq ≤ 0.02 oder Budget.
             var lower = qLow        // gescheitert (oder nicht evaluiert)
             var upper = qHigh       // bestanden
-            while evaluations < maxEvaluations, (upper - lower) > minimumInterval {
+            while evaluations < evaluationLimit, (upper - lower) > minimumInterval {
                 let mid = (lower + upper) / 2
                 guard let midRung = evaluateCounted(mid) else { break }
                 if midRung.passed { upper = mid } else { lower = mid }
@@ -138,6 +195,7 @@ enum BracketedJPEGSearch {
                     policy: Policy,
                     sourceSample: QualityGates.Sample? = nil,
                     anchorCheck: AnchorCheck? = nil,
+                    reuseTargetAnchor: Bool = false,
                     perceptualLimitIsGate: Bool = false) -> [JPEGSearchRung] {
         let evaluator = makeEvaluator(reference: reference, sourceSample: sourceSample)
         let prepared = JPEGEncoder.preparePixels(reference)
@@ -149,17 +207,24 @@ enum BracketedJPEGSearch {
         // schneller und vermeidet knappe Bisektionsabweichungen an Kleingrafiken.
         let useFastSearch: Bool = {
             guard backend == .mozjpeg, prepared != nil,
-                  reference.width * reference.height >= 500_000,
-                  case .bracketed(let low, let high, _, _, _) = policy,
-                  max(low, high) > min(low, high) else { return false }
-            return true
+                  case .bracketed(let low, let high, _, _, _) = policy else { return false }
+            let span = max(low, high) - min(low, high)
+            guard span > 0 else { return false }
+            // Wide ladders (Smart/Small, span >= 0.15) benefit from fastSearch
+            // down to 128x128; narrow ladders (Quality) keep the 0.5 MP cutoff.
+            let minPixels = span >= 0.15 ? 16_384 : 500_000
+            return reference.width * reference.height >= minPixels
         }()
         let evaluateWithMode: @Sendable (Double, JPEGEncoder.MozjpegMode) -> JPEGSearchRung? = { quality, mode in
             let start = ContinuousClock.now
+            // On the Smart target raster, the q75 anchor is already full-encoded
+            // and decoded — reuse it in both fastSearch and full passes.
+            let cachedAnchor = reuseTargetAnchor
+                && quality == QualityGatePolicy.smartAnchorQuality ? anchorCheck : nil
             guard let (data, decoded, comparison) = encodeAndCompare(
                 reference, quality: quality, backend: backend,
                 prepared: prepared, evaluator: evaluator,
-                mozjpegMode: mode) else { return nil }
+                mozjpegMode: mode, cachedAnchor: cachedAnchor) else { return nil }
             let evaluated = comparison.map { evaluator.measureWithEdgeIntroduction(candidate: $0) }
             let measurement = evaluated?.measurement
             let edgeIntro = evaluated?.edgeIntroduction
@@ -183,12 +248,13 @@ enum BracketedJPEGSearch {
                     passed = false
                 }
             }
-            if passed, let anchorCheck {
-                passed = anchorCheck.admits(decoded)
-            }
             if passed, perceptualLimitIsGate,
                (perceptual ?? 0) > PerceptualScore.catastrophicLimit {
                 passed = false
+            }
+            // The cached anchor image always admits itself (ΔSSIM = 0 >= -tolerance).
+            if passed, cachedAnchor == nil, let anchorCheck {
+                passed = anchorCheck.admits(decoded)
             }
             return JPEGSearchRung(quality: quality, data: data,
                                   measurement: measurement,
@@ -210,6 +276,10 @@ enum BracketedJPEGSearch {
             return run(policy: policy, evaluate: evaluateOne)
         }
         let qLow = min(low, high), qHigh = max(low, high)
+        // Only the exact Smart target raster can reuse the anchor. Other
+        // presets and resolution rungs retain their original search.
+        let preferMidpoint = reuseTargetAnchor && anchorCheck != nil
+            && (qLow + qHigh) / 2 == QualityGatePolicy.smartAnchorQuality
         var ready: [UInt64: JPEGSearchRung?] = [:]
         func precompute(_ qualities: [Double]) {
             let missing = qualities.filter { ready[$0.bitPattern] == nil }
@@ -221,8 +291,8 @@ enum BracketedJPEGSearch {
             for (quality, result) in zip(missing, results) { ready[quality.bitPattern] = result }
         }
         let firstMid = (qLow + qHigh) / 2
-        let searched = run(policy: policy) { quality in
-            if ready[quality.bitPattern] == nil {
+        let searched = run(policy: policy, preferMidpoint: preferMidpoint) { quality in
+            if !preferMidpoint, ready[quality.bitPattern] == nil {
                 if quality == qHigh {
                     precompute([qHigh, qLow])
                 } else if quality == firstMid, (qHigh - qLow) > minimumInterval {
@@ -249,6 +319,13 @@ enum BracketedJPEGSearch {
             rung.passed && (!needsSafeScore || (rung.perceptualScore ?? 0) <= PerceptualScore.catastrophicLimit)
         }
         let failedSearched = searched.filter { !$0.passed }
+        // If the winning rung is the cached full-encoded Smart target anchor,
+        // it is already finalized and verified — avoid a duplicate pass.
+        if reuseTargetAnchor, anchorCheck != nil,
+           bestFast.quality == QualityGatePolicy.smartAnchorQuality,
+           isAcceptable(bestFast) {
+            return failedSearched + [bestFast]
+        }
         var finalized: [JPEGSearchRung] = []
         if let finalWinner = evaluateWithMode(bestFast.quality, .full) {
             finalized.append(finalWinner)
@@ -259,6 +336,17 @@ enum BracketedJPEGSearch {
            let step1 = evaluateWithMode(probeQ, .full) {
             finalized.append(step1)
             if isAcceptable(step1) { return failedSearched + finalized }
+        }
+        // On the Smart target raster, check the already-encoded q75 anchor
+        // before jumping above it to midQ/qHigh.
+        if reuseTargetAnchor, anchorCheck != nil,
+           probeQ < QualityGatePolicy.smartAnchorQuality - 0.001,
+           QualityGatePolicy.smartAnchorQuality < qHigh {
+            if let anchorRung = evaluateWithMode(QualityGatePolicy.smartAnchorQuality, .full) {
+                finalized.append(anchorRung)
+                if isAcceptable(anchorRung) { return failedSearched + finalized }
+            }
+            probeQ = QualityGatePolicy.smartAnchorQuality
         }
         let midQ = (probeQ + qHigh) / 2
         if midQ > probeQ + 0.005, midQ < qHigh - 0.005,
@@ -292,6 +380,8 @@ enum BracketedJPEGSearch {
         /// das das Gate samt Anker hält und diesen Wert unterbietet, dominiert
         /// die größeren Stufen.
         let anchorBytes: Int
+        let encodedData: Data
+        let decodedImage: CGImage
 
         /// `image` ist das Bild auf Zielgröße, `sample` die feine
         /// Originalstichprobe; `nil`, wenn der Anker nicht messbar ist.
@@ -305,6 +395,8 @@ enum BracketedJPEGSearch {
             self.reference = reference
             self.anchor = anchor
             self.anchorBytes = data.count
+            self.encodedData = data
+            self.decodedImage = decoded
         }
 
         func admits(_ decoded: CGImage) -> Bool {
@@ -343,12 +435,13 @@ enum BracketedJPEGSearch {
                                          backend: JPEGBackend,
                                          prepared: JPEGEncoder.PreparedPixels?,
                                          evaluator: QualityGates.Evaluator,
-                                         mozjpegMode: JPEGEncoder.MozjpegMode = .full)
+                                         mozjpegMode: JPEGEncoder.MozjpegMode = .full,
+                                         cachedAnchor: AnchorCheck? = nil)
         -> (data: Data, decoded: CGImage, comparison: CGImage?)? {
-        guard let data = ImageResampler.encodeJPEG(reference, quality: quality,
+        guard let data = cachedAnchor?.encodedData ?? ImageResampler.encodeJPEG(reference, quality: quality,
                                                    backend: backend, prepared: prepared,
                                                    mozjpegMode: mozjpegMode),
-              let decoded = ImageResampler.decodeJPEG(data) else { return nil }
+              let decoded = cachedAnchor?.decodedImage ?? ImageResampler.decodeJPEG(data) else { return nil }
         let comparison = ImageResampler.resize(decoded,
             to: PixelSize(width: evaluator.reference.width,
                           height: evaluator.reference.height), components: 3)
@@ -1661,7 +1754,8 @@ enum CandidateGenerator {
                 for probeRung in probeRungs(smallest: smallestRung) {
                     guard let probe = probe(rung: probeRung, target: target,
                                             targetImage: targetImage, grayscale: grayscale,
-                                            jpegOptions: jpegOptions) else { break }
+                                            jpegOptions: jpegOptions,
+                                            bound: originalBytes) else { break }
                     if Self.probeExceeds(probe, bound: originalBytes) {
                         traceJPEG(target: probeRung, result: probe,
                                   disposition: "probe-no-size-benefit")
@@ -1782,6 +1876,7 @@ enum CandidateGenerator {
                                             policy: policy,
                                             sourceSample: sourceSample,
                                             anchorCheck: anchorCheck,
+                                            reuseTargetAnchor: rung == target,
                                             perceptualLimitIsGate: perceptualLimitIsGate)
                 }
                 for rungResult in rungs {
@@ -1864,7 +1959,8 @@ enum CandidateGenerator {
         /// wie bisher. Das dekodierte Raster der Stufe bleibt im Cache und
         /// dient der Leiter, falls sie folgt.
         private func probe(rung: PixelSize, target: PixelSize, targetImage: CGImage,
-                           grayscale: Bool, jpegOptions: ImageCompressionOptions)
+                           grayscale: Bool, jpegOptions: ImageCompressionOptions,
+                           bound: Int)
             -> JPEGSearchRung? {
             // C3: auch bei fester Qualität (Eigene) – dann ist sie die einzige
             // Stufe und damit selbst die Untergrenze.
@@ -1889,8 +1985,22 @@ enum CandidateGenerator {
             } else {
                 reference = ImageResampler.resize(decoded, to: rung, grayscale: grayscale)
             }
-            guard let reference,
-                  let data = ImageResampler.encodeJPEG(reference, quality: quality,
+            guard let reference else { return nil }
+            // Fast MozJPEG probe first (~10x faster): if fastSearch is already
+            // below the skip bound, full trellis will be even smaller. Confirm
+            // with full MozJPEG only when fastSearch exceeds the bound.
+            if jpegOptions.jpegBackend == .mozjpeg,
+               let fastData = ImageResampler.encodeJPEG(reference, quality: quality,
+                                                        backend: .mozjpeg,
+                                                        mozjpegMode: .fastSearch) {
+                let fastProbe = JPEGSearchRung(quality: quality, data: fastData,
+                                               measurement: nil, passed: false,
+                                               runtimeMs: stageMs(since: start))
+                if !Self.probeExceeds(fastProbe, bound: bound) {
+                    return fastProbe
+                }
+            }
+            guard let data = ImageResampler.encodeJPEG(reference, quality: quality,
                                                        backend: jpegOptions.jpegBackend)
             else { return nil }
             return JPEGSearchRung(quality: quality, data: data, measurement: nil,
@@ -2146,16 +2256,29 @@ enum CandidateGenerator {
             // Dieselbe Regel wie im Foto-Pfad, nur mit der strengeren
             // Schranke dieses Pfads (JPX-Vorschaubild des Euklid-Scans: fünf
             // Kodierungen je Seite, die kleinste doppelt so groß).
-            if originalBytes > 0, CandidateGenerator.probeApplies(to: resource),
-               let probeData = ImageResampler.encodeJPEG(reference, quality: qLow,
-                                                         backend: options.jpegBackend) {
-                let probe = JPEGSearchRung(quality: qLow, data: probeData,
-                                           measurement: nil, passed: false, runtimeMs: 0)
+            if originalBytes > 0, CandidateGenerator.probeApplies(to: resource) {
                 let bound = Int(Double(originalBytes) * Self.sizeLeverageThreshold) + 1
-                if Self.probeExceeds(probe, bound: bound) {
-                    traceJPEG(target: target, result: probe,
-                              disposition: "graphics-probe-no-leverage")
-                    return
+                var needsFullProbe = true
+                if options.jpegBackend == .mozjpeg,
+                   let fastData = ImageResampler.encodeJPEG(reference, quality: qLow,
+                                                            backend: .mozjpeg,
+                                                            mozjpegMode: .fastSearch) {
+                    let fastProbe = JPEGSearchRung(quality: qLow, data: fastData,
+                                                   measurement: nil, passed: false, runtimeMs: 0)
+                    if !Self.probeExceeds(fastProbe, bound: bound) {
+                        needsFullProbe = false
+                    }
+                }
+                if needsFullProbe,
+                   let probeData = ImageResampler.encodeJPEG(reference, quality: qLow,
+                                                             backend: options.jpegBackend) {
+                    let probe = JPEGSearchRung(quality: qLow, data: probeData,
+                                               measurement: nil, passed: false, runtimeMs: 0)
+                    if Self.probeExceeds(probe, bound: bound) {
+                        traceJPEG(target: target, result: probe,
+                                  disposition: "graphics-probe-no-leverage")
+                        return
+                    }
                 }
             }
             guard let originalSize = referenceSize,

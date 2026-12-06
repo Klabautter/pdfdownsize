@@ -139,6 +139,45 @@ import CoreGraphics
         #expect(abs((BracketedJPEGSearch.winner(in: rungs)?.quality ?? 0) - 0.90) < 1e-9)
     }
 
+    /// Smart midpoint-seeded search skips qHigh when the anchor midpoint passes
+    /// safely, searches the same lower grid points without duplicates, and
+    /// falls back to qHigh when the midpoint fails.
+    @Test func midpointSeedSkipsQHighAndBisectsLowerHalf() {
+        let smartPolicy = BracketedJPEGSearch.Policy.bracketed(
+            qLow: 0.60, qHigh: 0.90,
+            gate: QualityGatePolicy.policy(matching: 0.90, imageClass: .photo),
+            imageClass: .photo, minimumSSIM: 0.90)
+
+        // Safe midpoint (0.75) passes; 0.675 fails; 0.7125 passes -> skips 0.90 and 0.60.
+        var evaluated: [Double] = []
+        let rungs = BracketedJPEGSearch.run(policy: smartPolicy, preferMidpoint: true) { q in
+            evaluated.append(q)
+            let passes = q >= 0.71
+            return Self.scriptedRung(q, points: [
+                ScriptedPoint(quality: q, bytes: Int(q * 1000), passes: passes)])
+        }
+        #expect(Set(evaluated).count == evaluated.count)
+        #expect(!evaluated.contains(0.90))
+        #expect(!evaluated.contains(0.60))
+        #expect(evaluated.count == 3)
+        #expect(abs((BracketedJPEGSearch.winner(in: rungs)?.quality ?? 0) - 0.7125) < 1e-9)
+
+        // Failed midpoint (0.75) falls back to qHigh and bisects [0.75, 0.90]
+        // without re-evaluating 0.75 or testing 0.60.
+        var fallbackEvaluated: [Double] = []
+        let fallbackRungs = BracketedJPEGSearch.run(policy: smartPolicy, preferMidpoint: true) { q in
+            fallbackEvaluated.append(q)
+            let passes = q >= 0.82
+            return Self.scriptedRung(q, points: [
+                ScriptedPoint(quality: q, bytes: Int(q * 1000), passes: passes)])
+        }
+        #expect(Set(fallbackEvaluated).count == fallbackEvaluated.count)
+        #expect(fallbackEvaluated.first == 0.75)
+        #expect(fallbackEvaluated.contains(0.90))
+        #expect(!fallbackEvaluated.contains(0.60))
+        #expect(abs((BracketedJPEGSearch.winner(in: fallbackRungs)?.quality ?? 0) - 0.825) < 1e-9)
+    }
+
     @Test func bisektionStopptBeiDeltaQ() {
         var evaluated: [Double] = []
         let rungs = BracketedJPEGSearch.run(policy: Self.policy) { q in
