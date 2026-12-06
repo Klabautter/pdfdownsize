@@ -96,7 +96,7 @@ enum PageScanAnalyzer {
         let (classification, confidence) = classify(
             largestCoverage: largest, coverage: coverage,
             visibleChars: text.visibleCharacters, invisibleChars: text.invisibleCharacters,
-            vectorOperators: text.vectorOperators)
+            vectorOperators: text.vectorOperators, imageCount: placements.count)
 
         return PageAnalysis(
             pageIndex: pageIndex,
@@ -156,7 +156,7 @@ enum PageScanAnalyzer {
                                  coverage: Double,
                                  visibleChars: Int,
                                  invisibleChars: Int,
-                                 vectorOperators: Int)
+                                 vectorOperators: Int, imageCount: Int)
         -> (PageContentClass, Double) {
 
         if largestCoverage >= 0.90 {
@@ -169,7 +169,10 @@ enum PageScanAnalyzer {
             if visibleChars >= 32 {
                 return (.mixed, 0.60)
             }
-            return (.rasterScan, largestCoverage >= 0.97 && visibleChars == 0 ? 0.90 : 0.75)
+            // A small scan margin is not evidence against a single-raster page.
+            let confident = largestCoverage >= 0.97
+                || (imageCount == 1 && largestCoverage >= 0.95)
+            return (.rasterScan, confident && visibleChars == 0 ? 0.90 : 0.75)
         }
 
         if coverage >= 0.30 {

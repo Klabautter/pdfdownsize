@@ -115,7 +115,7 @@ import Foundation
             documentID: input.lastPathComponent,
             documentBytes: Int(Compressor.fileSize(of: input)),
             pixels: LibQPDFPixelSource(document: document),
-            mrcOnDemand: { _ in requested = true; return [] },
+            mrcOnDemand: { _, _ in requested = true; return [] },
             pageAnalyses: try PageScanAnalyzer.analyze(document: document, resources: resources))
         return requested
     }

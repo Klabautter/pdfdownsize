@@ -532,7 +532,17 @@ enum CandidateGenerator {
                               allowsQuantizedPalette: allowsQuantizedPalette)
         // Masterplan C4: Abbruch je Leiterstufe statt erst nach dem Bild.
         session.isCancelled = isCancelled
-        session.run(classifierPolicy: classifierPolicy)
+        // Verified 1x1 layered-foreground flattening already passed full-page QA
+        // (SSIM >= 0.99) at ~14 B; skip redundant full-res JPEG candidate search.
+        let hasVerifiedFlattenedFG = mrc.contains { entry in
+            guard case .mrc(let descriptor) = entry.candidate.kind,
+                  descriptor.flattenedForeground != nil else { return false }
+            return resource.encodedByteCount < 0
+                || entry.candidate.metrics.encodedBytes < resource.encodedByteCount
+        }
+        if !hasVerifiedFlattenedFG {
+            session.run(classifierPolicy: classifierPolicy)
+        }
         // V2-7 (§13) – QA-geprüfte MRC-Seitenbündel der Seite: Sie
         // konkurrieren im Set des DOMINANTEN RASTERBILDES mit dessen
         // normalen Kandidaten; die Seiten-QA (§13.10) ist ihr Gate.

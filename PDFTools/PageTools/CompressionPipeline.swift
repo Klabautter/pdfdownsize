@@ -123,7 +123,12 @@ enum CompressionPipeline {
             // 2026-10-15 nur bei Bedarf: Der Planner ruft die Provision nach
             // der Kandidatensuche fuer die Seiten, deren bester Kandidat noch
             // zu gross ist (Schwelle im MRCProvisionBudget).
-            let mrcOnDemand: (Set<Int>) throws -> [MRCProvision] = { pages in
+            let layered = try StageTimer.run(stageTimer, .mrcProvisionMs) {
+                try LayeredForegroundFlattener.provision(
+                    inputURL: inputURL, resources: resources, pixels: pixels,
+                    options: options, pageAnalyses: analyses, isCancelled: isCancelled)
+            }
+            let mrcOnDemand: (Set<Int>, [Int: MRCPageCompetitor]) throws -> [MRCProvision] = { pages, competitors in
                 try StageTimer.run(stageTimer, .mrcProvisionMs) {
                     try MRCPageRewriter.provision(document: document,
                                                   inputURL: inputURL,
@@ -132,6 +137,7 @@ enum CompressionPipeline {
                                                   options: options,
                                                   pageAnalyses: analyses,
                                                   onlyPages: pages,
+                                                  competitors: competitors,
                                                   isCancelled: isCancelled,
                                                   workProgress: ledger)
                 }
@@ -156,6 +162,7 @@ enum CompressionPipeline {
                 stageTimer: stageTimer,
                 overrides: overrides,
                 store: store,
+                mrc: layered,
                 mrcOnDemand: mrcOnDemand,
                 fonts: fonts,
                 pageAnalyses: analyses,
@@ -216,7 +223,10 @@ enum CompressionPipeline {
             // gleiche Aufrufe, gleiche Fehlerbehandlung (früher schluckte
             // `try?` hier Fehler, die `run` weiterwirft – zwei Pfade mit
             // unterschiedlichem Ausgang für dieselbe Eingabe).
-            let mrcOnDemand: (Set<Int>) throws -> [MRCProvision] = { pages in
+            let layered = try LayeredForegroundFlattener.provision(
+                inputURL: inputURL, resources: resources, pixels: pixels,
+                options: options, pageAnalyses: analyses, isCancelled: isCancelled)
+            let mrcOnDemand: (Set<Int>, [Int: MRCPageCompetitor]) throws -> [MRCProvision] = { pages, competitors in
                 try MRCPageRewriter.provision(document: document,
                                               inputURL: inputURL,
                                               resources: resources,
@@ -224,6 +234,7 @@ enum CompressionPipeline {
                                               options: options,
                                               pageAnalyses: analyses,
                                               onlyPages: pages,
+                                                  competitors: competitors,
                                               isCancelled: isCancelled)
             }
             let fonts = try FontOptimizer.provision(document: document,
@@ -238,6 +249,7 @@ enum CompressionPipeline {
                 isCancelled: isCancelled,
                 overrides: overrides,
                 store: store,
+                mrc: layered,
                 mrcOnDemand: mrcOnDemand,
                 fonts: fonts,
                 pageAnalyses: analyses)
