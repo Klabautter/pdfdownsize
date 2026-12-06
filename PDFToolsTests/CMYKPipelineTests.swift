@@ -109,7 +109,7 @@ import PDFKit
 
     // MARK: - Phase 6a – CMYK-Flate verifizieren
 
-    /// Der Pfad: CMYK-Input → Downsample in CMYK → Flate + Predictor.
+    /// Quality retains the lossless path: CMYK-Input → Downsample in CMYK → Flate + Predictor.
     /// Streamgenau geprüft: gleicher Farbraum, verlustfreier Filter,
     /// Vierkanaligkeit, und die Ausgabepixel sind der RESAMPLETE Eingabe-
     /// Raster (dieselbe Herleitung wie in Planner/Executor).
@@ -117,7 +117,7 @@ import PDFKit
         let url = try PDFFixtures.cmykPhotoPDF()
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let planned = try CompressionPipeline.plan(inputURL: url, options: .smart)
+        let planned = try CompressionPipeline.plan(inputURL: url, options: CompressionOptions(image: .quality))
         try #require(planned.plan.transformedActions.count == 1)
         guard case .losslessResize(_, let target, let grayscale, _, _, _) =
                 planned.plan.actions[0] else {
@@ -129,7 +129,7 @@ import PDFKit
             .appendingPathComponent("cmyk-flate-\(UUID().uuidString).pdf")
         defer { try? FileManager.default.removeItem(at: out) }
         _ = try CompressionPipeline.run(inputURL: url, outputURL: out,
-                                        options: .smart)
+                                        options: CompressionOptions(image: .quality))
 
         let core = try PDFCoreDocument(path: out.path)
         let r = try #require(try core.imageResources().first)

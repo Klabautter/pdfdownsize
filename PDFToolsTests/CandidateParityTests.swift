@@ -72,7 +72,7 @@ import Foundation
                    makeFixture: { try PDFFixtures.bilevelScanPDF(pixels: 900,
                                                                   rows: 1200,
                                                                   placedPoints: 144) }),
-        FixtureRow(label: "CMYK verlustfrei (smart)",
+        FixtureRow(label: "CMYK kontrolliert (smart)",
                    options: .smart,
                    allowedKinds: ["flate", "keep"],
                    makeFixture: { try PDFFixtures.cmykPhotoPDF(pixelWidth: 2000) }),

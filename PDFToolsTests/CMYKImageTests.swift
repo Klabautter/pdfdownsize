@@ -55,21 +55,18 @@ import PDFKit
         #expect(r.width < 2000, "Nicht verkleinert: \(r.width)")
     }
 
-    /// Und es bleibt verlustfrei kodiert – kein JPEG.
-    ///
-    /// Ein CMYK-JPEG müsste die Adobe-Konvention treffen. Solange wir das
-    /// nicht nachweislich beherrschen, ist der verlustfreie Weg der richtige.
-    @Test(.hangGuard) func cmykIsNeverStoredAsJPEG() throws {
+    /// Quality keeps the established non-DCT lossless path. Smart may now
+    /// choose a separately gated, four-channel YCCK candidate.
+    @Test(.hangGuard) func qualityCMYKFlateIsNeverStoredAsJPEG() throws {
         let url = try PDFFixtures.cmykPhotoPDF()
         defer { try? FileManager.default.removeItem(at: url) }
-        let result = try Compressor().compress(inputURL: url, mode: .smart)
+        let result = try Compressor().compress(inputURL: url, mode: .quality)
         defer { try? FileManager.default.removeItem(at: result.outputURL) }
 
         let out = try PDFCoreDocument(path: result.outputURL.path)
         let r = try #require(try out.imageResources().first)
         #expect(r.terminalFilter != .dct, """
-            CMYK wurde als JPEG gespeichert – die Adobe-Konvention mit \
-            invertierten Werten ist dabei nicht abgesichert.
+            Quality must retain lossless coding for a non-DCT CMYK input.
             """)
     }
 
