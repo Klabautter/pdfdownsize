@@ -287,7 +287,7 @@ import CoreGraphics
             resources: [resource], options: options,
             documentID: "catfloor-harmless-legacy", documentBytes: 900_000,
             pixels: FixedPixelSource(image: image))
-        guard case .jpeg(_, let target, let quality, _, _, _, _) = try #require(
+        guard case .jpeg(_, let target, let quality, _, _, _, _, _) = try #require(
             legacy.plan.transformedActions.first) else {
             Issue.record("Harmloser Custom-Kandidat wurde verworfen: \(legacy.plan.actions)")
             return
@@ -301,7 +301,7 @@ import CoreGraphics
             resources: [resource], options: candidateOptions,
             documentID: "catfloor-harmless-candidate", documentBytes: 900_000,
             pixels: FixedPixelSource(image: image))
-        guard case .jpeg(_, _, let candidateQuality, _, _, _, _) = try #require(
+        guard case .jpeg(_, _, let candidateQuality, _, _, _, _, _) = try #require(
             candidate.plan.transformedActions.first) else {
             Issue.record("Harmloser Custom-Kandidat im Candidate-Pfad verworfen: \(candidate.plan.actions)")
             return

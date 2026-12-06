@@ -306,11 +306,16 @@ import PDFKit
 
         let core = try PDFCoreDocument(path: result.outputURL.path)
         let r = try #require(try core.imageResources().first)
-        #expect(r.colorSpace == .deviceCMYK, "Farbraum geändert: \(r.colorSpace)")
-        #expect(r.terminalFilter == .dct, "Kein YCCK-Kandidat im Dokument")
-        let bytes = try #require(core.imageStreamData(objectID: r.objectID,
-                                                      decoded: false))
-        #expect(CMYKReencode.adobeTransformByte(bytes) == 2)
+        // Smart v2: der ColorSync-CMYK→sRGB-Hebel (SmartImageLever) darf das
+        // Bild als DeviceRGB-DCT schreiben; sonst bleibt der YCCK-Kandidat.
+        #expect(r.terminalFilter == .dct, "Kein DCT-Kandidat im Dokument")
+        if r.colorSpace == .deviceCMYK {
+            let bytes = try #require(core.imageStreamData(objectID: r.objectID,
+                                                          decoded: false))
+            #expect(CMYKReencode.adobeTransformByte(bytes) == 2)
+        } else {
+            #expect(r.colorSpace == .deviceRGB, "Farbraum: \(r.colorSpace)")
+        }
         #expect(r.width < 2000, "Nicht verkleinert")
     }
 }

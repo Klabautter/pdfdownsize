@@ -74,7 +74,8 @@ import Foundation
                                                                   placedPoints: 144) }),
         FixtureRow(label: "CMYK kontrolliert (smart)",
                    options: .smart,
-                   allowedKinds: ["flate", "cmyk", "keep"],
+                   // Smart v2: ColorSync CMYK → sRGB erscheint als "jpeg".
+                   allowedKinds: ["flate", "cmyk", "jpeg", "keep"],
                    makeFixture: { try PDFFixtures.cmykPhotoPDF(pixelWidth: 2000) }),
         FixtureRow(label: "JPX-Input (smart)",
                    options: .smart,

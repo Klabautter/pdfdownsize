@@ -203,14 +203,16 @@ import PDFKit
         // einer Konstanten. Der JPEG-Kandidat muss kleiner sein als der
         // JPX-Stream (Never-Grow), sonst hätte KEEP zu gelten.
         guard case .jpeg(let id, let target, _, let grayscale, _,
-                         let original, let expected) =
+                         let original, let expected, _) =
                 try #require(outcome.plan.transformedActions.first) else {
             Issue.record("Erwartete JPEG-Aktion, war: \(outcome.plan.actions)")
             return
         }
         // H2 predates Package 6: Smart also searches 180/150 DPI. Match
         // width AND height of a placement-derived rung, not independent sets.
-        let dpis = [150.0, 180.0, ImageCompressionOptions.smart.targetDPI]
+        // Smart v2 photo lever: SmartImageCalibration.photoDPI.
+        let dpis = [150.0, 180.0, SmartImageCalibration.photoDPI,
+                    ImageCompressionOptions.smart.targetDPI]
         let validRung = dpis.contains { dpi in
             target == PixelSize(width: Int((240.0 * (dpi / 288.0)).rounded(.up)),
                                 height: Int((180.0 * (dpi / 288.0)).rounded(.up)))
@@ -255,7 +257,7 @@ import PDFKit
                                                   outputURL: out,
                                                   options: .smart)
 
-        guard case .jpeg(_, let target, _, _, let ssim, let original, let encoded)? = outcome.plan.actions.first else {
+        guard case .jpeg(_, let target, _, _, let ssim, let original, let encoded, _)? = outcome.plan.actions.first else {
             Issue.record("Erwartete JPEG-Aktion, war: \(outcome.plan.actions)")
             return
         }
@@ -418,7 +420,7 @@ import PDFKit
                                                   options: .smart)
 
         guard case .jpeg(_, let target, _, let grayscale, _,
-                         let original, let expected) =
+                         let original, let expected, _) =
                 try #require(outcome.plan.transformedActions.first) else {
             Issue.record("Erwartete JPEG-Aktion, war: \(outcome.plan.actions)")
             return

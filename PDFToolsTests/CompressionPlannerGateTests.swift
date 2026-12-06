@@ -173,7 +173,7 @@ import PDFKit
 
         let planned = try CompressionPipeline.plan(inputURL: url, options: options)
         let action = try #require(planned.plan.transformedActions.first)
-        guard case .jpeg(_, _, let quality, _, let ssim, _, _) = action else {
+        guard case .jpeg(_, _, let quality, _, let ssim, _, _, _) = action else {
             Issue.record("Kein JPEG-Plan: \(action)")
             return
         }

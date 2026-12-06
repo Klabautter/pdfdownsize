@@ -46,11 +46,14 @@ import PDFKit
             Nicht kleiner: \(inBytes) → \(result.outputBytes)
             """)
 
+        // Smart v2 (Nutzerfreigabe 2026-12-06): Smart darf CMYK per ColorSync
+        // als sRGB-JPEG liefern (gated); sonst bleibt es CMYK. Qualität hält
+        // CMYK immer (qualityCMYKFlateIsNeverStoredAsJPEG).
         let out = try PDFCoreDocument(path: result.outputURL.path)
         let r = try #require(try out.imageResources().first)
-        #expect(r.colorSpace == .deviceCMYK, """
-            Der Farbraum wurde geändert: \(r.colorSpace). Bei Druckdaten ist \
-            das eine Farbveränderung, keine Kompression.
+        #expect(r.colorSpace == .deviceCMYK
+                    || (r.colorSpace == .deviceRGB && r.terminalFilter == .dct), """
+            Unerwarteter Farbraum: \(r.colorSpace) / \(String(describing: r.terminalFilter)).
             """)
         #expect(r.width < 2000, "Nicht verkleinert: \(r.width)")
     }
@@ -68,6 +71,7 @@ import PDFKit
         #expect(r.terminalFilter != .dct, """
             Quality must retain lossless coding for a non-DCT CMYK input.
             """)
+        #expect(r.colorSpace == .deviceCMYK, "Qualität muss CMYK erhalten: \(r.colorSpace)")
     }
 
     /// Die Seite sieht danach aus wie vorher.

@@ -1239,6 +1239,13 @@ enum CandidateGenerator {
 
             let grayscale = options.forceGrayscale || stats.isGrayscale
 
+            // Smart v2 Stage 1 – kalibrierte Bildhebel als zusätzliche
+            // Kandidaten (nur Smart); der Optimierer wählt wie immer den
+            // kleinsten zulässigen.
+            let smartLeverPassed = addSmartV2Levers(imageClass: imageClass,
+                                                    grayscale: grayscale,
+                                                    targetImage: targetImage)
+
             // Graustufen angefordert, Bild schon grau, kein Resize nötig.
             // Qualität und Custom (ab 75 %) bleiben hier stehen. Klein, Smart
             // und Custom mit explizit gesenkter Qualität (< 75 %) laufen auch
@@ -1293,7 +1300,11 @@ enum CandidateGenerator {
             // Lab, Separation und DeviceN nehmen denselben Weg: verlustfrei
             // verkleinert im eigenen Farbraum, der /ColorSpace bleibt.
             if !resource.pixelColorSpace.allowsLossyReplacement {
-                runCMYKPath(target: target, targetImage: targetImage)
+                // Smart v2: Hat der sRGB-Kandidat sein Gate gehalten, entfällt
+                // die teure YCCK-Leiter (sie unterbietet ihn praktisch nie).
+                if !smartLeverPassed {
+                    runCMYKPath(target: target, targetImage: targetImage)
+                }
                 return
             }
 
@@ -1498,6 +1509,286 @@ enum CandidateGenerator {
                     }
                 }
             }
+        }
+
+        // MARK: Smart v2 Stage 1 – Bildhebel
+
+        /// Fügt die kalibrierten Smart-v2-Kandidaten hinzu. Rückgabe: true,
+        /// wenn ein Hebel sein Gate gehalten hat und im Set steht.
+        private mutating func addSmartV2Levers(imageClass: ImageClass,
+                                               grayscale: Bool,
+                                               targetImage: CGImage) -> Bool {
+            guard !cancelled else { return false }
+            let contentClass = classification?.contentClass ?? .unknown
+            if SmartImageLever.cmykToSRGBAllowed(resource: resource, options: options) {
+                return addSmartJPEGLever(kind: .cmykToSRGB, contentClass: contentClass)
+            }
+            guard SmartImageCalibration.applies(to: options), !grayscale,
+                  SmartImageLever.rgbAllowed(resource: resource, options: options)
+            else { return false }
+            // Kleine Streifen (Legenden-Swatches, Icons) sparen als JPEG kaum
+            // Bytes, verlieren aber bei 1× Schärfe: dort keine RGB-JPEG-Hebel.
+            let jpegSized = SmartImageLever.rgbJPEGSized(resource)
+            if imageClass == .photo {
+                return jpegSized && addSmartJPEGLever(kind: .photo, contentClass: contentClass)
+            }
+            // Grafik: zuerst die Chart-Palette (≤ 256 Farben, schärfer als
+            // JPEG); nur kontinuierliche Feingrafik (Drahtgitter, Renderings)
+            // darf danach JPEG 4:4:4 versuchen.
+            guard PaletteOptimizer.sampleExceedsPalette(targetImage, components: 3) else {
+                return false   // ≤ 256 Farben: der exakte Palettenpfad übernimmt
+            }
+            if addSmartChartPalette(contentClass: contentClass) { return true }
+            guard jpegSized, contentClass == .lineArt || contentClass == .unknown
+                    || contentClass == .mixedRaster else { return false }
+            return addSmartJPEGLever(kind: .fineGraphic, contentClass: contentClass)
+        }
+
+        /// Maskenpolitik der JPEG-Hebel: deckende Maske → ohne Auffüllen;
+        /// lesbare Maske im Bildraster → Auffüllen; unlesbare Maske nur beim
+        /// CMYK-Hebel auf Originalgröße (die Maske bleibt dort unverändert,
+        /// Prototyp-geprüft), sonst kein Kandidat (fail closed).
+        private func smartMaskPolicy(kind: SmartImageLever.Kind, target: PixelSize)
+            -> (allowed: Bool, inpaint: Bool, mask: (data: Data, width: Int, height: Int)?, note: String) {
+            guard resource.hasSoftMask else { return (true, false, nil, "none") }
+            let native = PixelSize(width: resource.width, height: resource.height)
+            guard let mask = pixels.softMask(for: resource) else {
+                let ok = kind == .cmykToSRGB && target == native
+                return (ok, false, nil, "unreadable")
+            }
+            if SmartImageLever.isOpaque(mask) { return (true, false, nil, "opaque") }
+            guard mask.width == native.width, mask.height == native.height,
+                  CompressionPlanner.canDecode(resource, target: native, pixels: pixels) else {
+                return (false, false, nil, "mask-geometry")
+            }
+            return (true, true, mask, "inpaint")
+        }
+
+        private mutating func addSmartJPEGLever(kind: SmartImageLever.Kind,
+                                                contentClass: ContentClass) -> Bool {
+            let start = ContinuousClock.now
+            let native = PixelSize(width: resource.width, height: resource.height)
+            let leverDPI = kind == .cmykToSRGB
+                ? SmartImageCalibration.cmykDPI(for: options) : kind.dpi
+            let target = CompressionPlanner.plannedSize(for: resource, options: options,
+                                                        dpi: leverDPI) ?? native
+            guard target.width <= native.width, target.height <= native.height,
+                  CompressionPlanner.canDecode(resource, target: target, pixels: pixels)
+            else { return false }
+            let policy = smartMaskPolicy(kind: kind, target: target)
+            guard policy.allowed else {
+                traceSmartLever(kind: kind.rawValue, target: target, bytes: nil,
+                                outcome: nil, note: "mask \(policy.note)")
+                return false
+            }
+            let variant = kind.variant(inpaint: policy.inpaint)
+            let profile = kind == .cmykToSRGB ? pixels.cmykGateColorSpace(for: resource) : nil
+            if kind == .cmykToSRGB, profile == nil { return false }
+            let view = SmartImageLever.viewSize(for: resource)
+            guard CompressionPlanner.canDecode(resource, target: view, pixels: pixels),
+                  let working = SmartImageLever.workingImage(
+                    resource: resource, target: target, variant: variant,
+                    decode: { decodedRaster(for: $0) }, softMask: policy.mask,
+                    cmykProfile: profile),
+                  let referenceView = SmartImageLever.workingImage(
+                    resource: resource, target: view, variant: variant,
+                    decode: { decodedRaster(for: $0) }, softMask: policy.mask,
+                    cmykProfile: profile) else {
+                traceSmartLever(kind: kind.rawValue, target: target, bytes: nil,
+                                outcome: nil, note: "decode-failed")
+                return false
+            }
+            // Kalibrierte Qualität, bei verfehltem Gate eine Stufe höher.
+            let qualities = [kind.quality,
+                             min(SmartImageCalibration.maximumRetryQuality,
+                                 kind.quality + SmartImageCalibration.retryQualityStep)]
+            var accepted: (quality: Double, data: Data, outcome: SmartImageLever.GateOutcome)?
+            for quality in qualities where accepted == nil {
+                guard let data = SmartImageLever.encode(working, quality: quality,
+                                                        variant: variant) else { break }
+                guard originalBytes < 0 || data.count < originalBytes else {
+                    traceSmartLever(kind: kind.rawValue, target: target, bytes: data.count,
+                                    outcome: nil, note: String(format: "never-grow q%.2f", quality))
+                    break
+                }
+                guard let outcome = SmartImageLever.gate(
+                        referenceView: referenceView, candidateJPEG: data,
+                        keepSourceValues: LibQPDFPixelSource.keepsSourceValues(resource),
+                        gateClass: QualityGateClass(contentClass: contentClass),
+                        kind: kind) else { break }
+                traceSmartLever(kind: kind.rawValue, target: target, bytes: data.count,
+                                outcome: outcome,
+                                note: String(format: "q%.2f", quality) + " mask \(policy.note)")
+                if outcome.passed { accepted = (quality, data, outcome) }
+            }
+            guard let accepted else { return false }
+            let data = accepted.data
+            let outcome = accepted.outcome
+            let quality = accepted.quality
+            let m = outcome.measurement
+            let candidateKind = CandidateKind.jpeg(target: target, quality: quality,
+                                                   backend: .mozjpeg, grayscale: false)
+            let action = ImageCompressionAction.jpeg(
+                objectID: objectID, target: target, selectedQuality: quality,
+                grayscale: false, expectedSSIM: m.globalSSIM,
+                originalEncodedBytes: originalBytes, expectedEncodedBytes: data.count,
+                variant: variant)
+            appendSmartLever(
+                id: CandidateID("smartv2-\(kind.rawValue)-\(objectID.objectNumber)-"
+                    + "\(objectID.generation)"),
+                kind: candidateKind, bytes: data.count, measurement: m,
+                runtimeMs: stageMs(since: start),
+                workingBytes: CandidateGenerator.workingBytes(for: target, components: 4),
+                reason: "Smart v2 \(kind.rawValue): \(target.width)×\(target.height), "
+                    + String(format: "q%.2f", quality)
+                    + (variant.chroma444 ? " 4:4:4" : " 4:2:0")
+                    + (variant.cmykToSRGB ? ", ColorSync CMYK→sRGB" : "")
+                    + (variant.inpaintTransparent ? ", Maske aufgefüllt" : ""),
+                action: action, payload: data)
+            return true
+        }
+
+        /// Chart-Palette: ≤ 256 Farben (Median-Cut, ohne Dithering) bei
+        /// 250 ppi, /Indexed + PNG-Prädiktor 15. Fehler-Gate p99,9 ≤ 40,
+        /// Mittel ≤ 3, dazu Katastrophen-Floor und Smart-Zelle der Klasse.
+        private mutating func addSmartChartPalette(contentClass: ContentClass) -> Bool {
+            let start = ContinuousClock.now
+            let native = PixelSize(width: resource.width, height: resource.height)
+            let target = CompressionPlanner.plannedSize(
+                for: resource, options: options,
+                dpi: SmartImageCalibration.chartPaletteDPI) ?? native
+            guard target.pixelCount <= PaletteOptimizer.fullVerificationPixelCap,
+                  CompressionPlanner.canDecode(resource, target: target, pixels: pixels),
+                  let input = decodedRaster(for: target),
+                  let resized = ImageResampler.resize(input, to: target, components: 3)
+            else { return false }
+            guard case .success(let encoded) = PaletteOptimizer.encodeQuantized(
+                    resized, dither: false, errorGate: .smartChart),
+                  let measurement = encoded.quality else {
+                traceSmartLever(kind: "chart-palette", target: target, bytes: nil,
+                                outcome: nil, note: "palette-gate")
+                return false
+            }
+            let gateClass = QualityGateClass(contentClass: contentClass)
+            var failure: String?
+            if case .fail(let v) = QualityGates.qualityVerdict(
+                policy: .catastrophicFloors(for: gateClass), measurement: measurement) {
+                failure = "catastrophic \(v)"
+            } else if case .fail(let v) = QualityGates.qualityVerdict(
+                policy: .policy(preset: .smart, imageClass: gateClass),
+                measurement: measurement) {
+                failure = "smart-floor \(v)"
+            } else if originalBytes >= 0, encoded.indexStream.count >= originalBytes {
+                failure = "never-grow"
+            }
+            traceSmartLever(kind: "chart-palette", target: target,
+                            bytes: encoded.indexStream.count,
+                            outcome: SmartImageLever.GateOutcome(
+                                measurement: measurement, maxTileDeltaE76: nil,
+                                passed: failure == nil, failure: failure),
+                            note: "entries \(encoded.paletteEntries)")
+            guard failure == nil else { return false }
+            let kind = CandidateKind.indexedFlate(target: target,
+                                                  paletteEntries: encoded.paletteEntries,
+                                                  bitsPerComponent: encoded.bitsPerComponent)
+            let action = ImageCompressionAction.indexed(
+                objectID: objectID, target: target,
+                bitsPerComponent: encoded.bitsPerComponent,
+                paletteComponents: encoded.components, palette: encoded.palette,
+                originalEncodedBytes: originalBytes,
+                expectedEncodedBytes: encoded.indexStream.count,
+                quantized: true, dithered: false)
+            appendSmartLever(
+                id: CandidateID("smartv2-palette-\(objectID.objectNumber)-\(objectID.generation)"),
+                kind: kind, bytes: encoded.indexStream.count, measurement: measurement,
+                runtimeMs: stageMs(since: start),
+                workingBytes: PaletteOptimizer.workingBytes(pixelCount: target.pixelCount,
+                                                            components: 3),
+                reason: "Smart v2 Chart-Palette (\(encoded.paletteEntries) Farben, "
+                    + "\(encoded.bitsPerComponent) bpc, Predictor 15, "
+                    + "\(target.width)×\(target.height))",
+                action: action, payload: encoded.indexStream)
+            return true
+        }
+
+        /// Nimmt einen Hebel-Kandidaten mit eigener ID auf (keine Kollision
+        /// mit Leiter-IDs). Volles Budget: verdrängt den größten
+        /// verlustbehafteten Kandidaten, sofern der größer ist.
+        private mutating func appendSmartLever(id: CandidateID, kind: CandidateKind,
+                                               bytes: Int,
+                                               measurement: QualityGateMeasurement,
+                                               runtimeMs: Double, workingBytes: Int64,
+                                               reason: String,
+                                               action: ImageCompressionAction,
+                                               payload: Data) {
+            if !hasSearchBudget {
+                let evictable = transforms.indices.filter { !transforms[$0].candidate.isLossless }
+                guard let largest = evictable.max(by: {
+                    transforms[$0].candidate.metrics.encodedBytes
+                        < transforms[$1].candidate.metrics.encodedBytes
+                }), transforms[largest].candidate.metrics.encodedBytes > bytes else { return }
+                transforms.remove(at: largest)
+            }
+            let candidate = CompressionCandidate(
+                id: id, objectID: objectID, kind: kind,
+                metrics: CandidateMetrics(
+                    encodedBytes: bytes,
+                    globalSSIM: measurement.globalSSIM,
+                    p05TileSSIM: measurement.p05TileSSIM,
+                    edgeScore: measurement.edgeWeightedScore,
+                    textScore: measurement.textRegionScore,
+                    deltaE76: measurement.meanDeltaE76,
+                    psnr: measurement.psnr,
+                    expectedRuntimeMs: runtimeMs,
+                    expectedPeakWorkingBytes: workingBytes,
+                    compatibilityRisk: CandidateGenerator.compatibilityRisk(kind),
+                    semanticRisk: CandidateGenerator.semanticRisk(kind, measurement: measurement)),
+                isLossless: false, pages: pages, reason: reason)
+            transforms.append((candidate, action, payload))
+            keepReason = .noSizeBenefit
+        }
+
+        /// Opt-in JSONL (PDFTOOLS_JPEG_SEARCH_TRACE): Hebel-Entscheidungen.
+        private func traceSmartLever(kind: String, target: PixelSize, bytes: Int?,
+                                     outcome: SmartImageLever.GateOutcome?, note: String) {
+            let env = ProcessInfo.processInfo.environment
+            guard let path = env["PDFTOOLS_JPEG_SEARCH_TRACE"]
+                    ?? env["TEST_RUNNER_PDFTOOLS_JPEG_SEARCH_TRACE"], !path.isEmpty else { return }
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            var row: [String: Any] = [
+                "object": "\(objectID.objectNumber) \(objectID.generation)",
+                "lever": kind, "pages": pages, "width": target.width, "height": target.height,
+                "source_width": resource.width, "source_height": resource.height,
+                "source_bytes": originalBytes, "note": note]
+            if let dpi = resource.effectiveDPI { row["source_dpi"] = dpi }
+            if let bytes { row["bytes"] = bytes }
+            if let outcome {
+                let m = outcome.measurement
+                row["passed"] = outcome.passed
+                if let failure = outcome.failure { row["failure"] = failure }
+                row["ssim"] = m.globalSSIM; row["tile_p05"] = m.p05TileSSIM
+                row["edge"] = m.edgeWeightedScore
+                if let t = m.textRegionScore { row["text"] = t }
+                if let d = m.meanDeltaE76 { row["delta_e"] = d }
+                if let w = m.worstTileSSIM { row["worst_tile"] = w }
+                if let r = m.peakChromaRetention, r.isFinite { row["chroma_retention"] = r }
+                if let t = outcome.maxTileDeltaE76 { row["tile_delta_e"] = t }
+            }
+            do {
+                try FileManager.default.createDirectory(at: directory,
+                                                        withIntermediateDirectories: true)
+                var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                data.append(10)
+                let file = directory.appendingPathComponent(
+                    "lever-\(objectID.objectNumber)-\(objectID.generation).jsonl")
+                if !FileManager.default.fileExists(atPath: file.path) {
+                    try data.write(to: file)
+                } else {
+                    let handle = try FileHandle(forWritingTo: file)
+                    defer { try? handle.close() }
+                    try handle.seekToEnd(); try handle.write(contentsOf: data)
+                }
+            } catch { NSLog("Smart lever trace failed: %@", String(describing: error)) }
         }
 
         /// CMYK-Pfad (§9.8): YCCK-Kandidat + 6b-Repack-Barriere oder

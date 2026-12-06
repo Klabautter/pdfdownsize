@@ -40,7 +40,7 @@ import PDFKit
             resource.placements.contains { $0.pageIndex == 21 && $0.resourceName == "/Im15" }
         })
         let action = try #require(result.plan.actions.first { $0.objectID == resource.objectID })
-        guard case .jpeg(_, let target, _, _, _, _, _) = action else {
+        guard case .jpeg(_, let target, _, _, _, _, _, _) = action else {
             Issue.record("Expected JPEG safety rung, got \(action)")
             return
         }

@@ -301,7 +301,7 @@ enum CompressionTraceWriter {
         case .losslessResize(_, let target, let grayscale, _, _, _):
             return "lossless_resize target=\(target.width)x\(target.height)"
                 + (grayscale ? " grayscale" : "")
-        case .jpeg(_, let target, let quality, let grayscale, _, _, _):
+        case .jpeg(_, let target, let quality, let grayscale, _, _, _, _):
             return String(format: "jpeg q=%.2f target=%dx%d%@",
                           quality, target.width, target.height,
                           grayscale ? " grayscale" : "")

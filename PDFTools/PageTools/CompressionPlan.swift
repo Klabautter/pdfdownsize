@@ -112,7 +112,8 @@ enum ImageCompressionAction: Hashable, Codable, Sendable {
               grayscale: Bool,
               expectedSSIM: Double?,
               originalEncodedBytes: Int,
-              expectedEncodedBytes: Int)
+              expectedEncodedBytes: Int,
+              variant: JPEGVariant? = nil)
 
     /// Phase 6C – kontrollierter CMYK-JPEG-Re-Encode (YCCK, transform 2).
     /// Steht nur im Plan, wenn der Kandidat das ΔE-Gate bestanden UND den
@@ -177,7 +178,7 @@ enum ImageCompressionAction: Hashable, Codable, Sendable {
         switch self {
         case .keep(let id, _, _): return id
         case .losslessResize(let id, _, _, _, _, _): return id
-        case .jpeg(let id, _, _, _, _, _, _): return id
+        case .jpeg(let id, _, _, _, _, _, _, _): return id
         case .cmykJpegReencode(let id, _, _, _, _): return id
         case .ccittG4(let id, _, _): return id
         case .jbig2(let id, _, _): return id
@@ -197,7 +198,7 @@ enum ImageCompressionAction: Hashable, Codable, Sendable {
         switch self {
         case .keep(_, _, let bytes): return bytes
         case .losslessResize(_, _, _, let bytes, _, _): return bytes
-        case .jpeg(_, _, _, _, _, let bytes, _): return bytes
+        case .jpeg(_, _, _, _, _, let bytes, _, _): return bytes
         case .cmykJpegReencode(_, _, _, let bytes, _): return bytes
         case .ccittG4(_, let bytes, _): return bytes
         case .jbig2(_, let bytes, _): return bytes
@@ -213,7 +214,7 @@ enum ImageCompressionAction: Hashable, Codable, Sendable {
         switch self {
         case .keep: return nil
         case .losslessResize(_, _, _, _, let bytes, _): return bytes
-        case .jpeg(_, _, _, _, _, _, let bytes): return bytes
+        case .jpeg(_, _, _, _, _, _, let bytes, _): return bytes
         case .cmykJpegReencode(_, _, _, _, let bytes): return bytes
         case .ccittG4(_, _, let bytes): return bytes
         case .jbig2(_, _, let bytes): return bytes
@@ -232,7 +233,7 @@ enum ImageCompressionAction: Hashable, Codable, Sendable {
         switch self {
         case .keep: return nil
         case .losslessResize(_, let target, _, _, _, _): return target
-        case .jpeg(_, let target, _, _, _, _, _): return target
+        case .jpeg(_, let target, _, _, _, _, _, _): return target
         case .cmykJpegReencode(_, let target, _, _, _): return target
         case .ccittG4, .jbig2: return nil
         case .bilevelResampled(_, let target, _, _, _): return target
@@ -245,7 +246,7 @@ enum ImageCompressionAction: Hashable, Codable, Sendable {
         switch self {
         case .keep: return false
         case .losslessResize(_, _, let gray, _, _, _): return gray
-        case .jpeg(_, _, _, let gray, _, _, _): return gray
+        case .jpeg(_, _, _, let gray, _, _, _, _): return gray
         case .cmykJpegReencode: return false
         case .ccittG4, .jbig2, .bilevelResampled: return false
         case .indexed(_, _, _, let paletteComponents, _, _, _, _, _):

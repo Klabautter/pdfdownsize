@@ -89,7 +89,7 @@ import Foundation
                 reasons[key, default: (0, 0)].n += 1
                 reasons[key, default: (0, 0)].bytes += max(bytes, 0)
                 keptBytes += max(bytes, 0)
-            case .jpeg(_, _, _, _, _, let from, let to):
+            case .jpeg(_, _, _, _, _, let from, let to, _):
                 jpegN += 1; fromBytes += max(from, 0); toBytes += to
             case .cmykJpegReencode(_, _, _, let from, let to):
                 cmykN += 1; fromBytes += max(from, 0); toBytes += to

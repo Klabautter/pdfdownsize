@@ -219,7 +219,7 @@ enum CompressionExecutor {
                 // Ohne sie verweigert die Bridge die Ersetzung – zweite
                 // Verteidigungslinie gegen ein unangewendetes /Decode, das
                 // Bilder umkehren würde.
-                case .jpeg(let objectID, let target, _, let grayscale, _, _, _):
+                case .jpeg(let objectID, let target, _, let grayscale, _, _, _, _):
                     try document.replaceImage(objectID: objectID,
                                               jpegData: payload,
                                               newWidth: target.width,
@@ -873,6 +873,17 @@ enum CompressionExecutor {
             break
         }
 
+        // Smart v2 Stage 1: abweichende JPEG-Variante (CMYK→sRGB, 4:4:4,
+        // Auffüllen unter der Maske) über DIESELBE Pipeline wie beim Planen.
+        if case .jpeg(_, let target, let quality, _, _, _, _, let variant?) = action {
+            guard let data = SmartImageLever.payload(resource: resource, target: target,
+                                                     quality: quality, variant: variant,
+                                                     pixels: pixels) else {
+                throw ExecutionError.payloadUnavailable(action.objectID)
+            }
+            return (data, nil)
+        }
+
         // Die Komponentenzahl muss hier DIESELBE sein wie beim Planen –
         // sonst schreibt der Executor RGB-Bytes in ein Objekt, das als CMYK
         // deklariert wird, und das Bild wäre unbrauchbar.
@@ -887,7 +898,7 @@ enum CompressionExecutor {
         }
 
         switch action {
-        case .jpeg(_, _, let quality, _, _, _, _):
+        case .jpeg(_, _, let quality, _, _, _, _, _):
             // Dasselbe Backend wie beim Planen – es kommt über den Plan
             // (`backend`), sonst lieferte der Fallback andere Kandidaten
             // als die Schätzung annahm.
@@ -944,7 +955,7 @@ enum CompressionExecutor {
                 // Quantisiert braucht RGB (der exakte Pfad deckt Grau ab).
                 guard paletteComponents == 3,
                       case .success(let encoded) = PaletteOptimizer.encodeQuantized(
-                          resized, dither: dithered) else {
+                          resized, dither: dithered, errorGate: .planned) else {
                     throw ExecutionError.payloadUnavailable(action.objectID)
                 }
                 return (encoded.indexStream, nil)
