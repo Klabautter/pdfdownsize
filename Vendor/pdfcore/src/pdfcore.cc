@@ -3953,6 +3953,64 @@ int pdfcore_save_single_page(pdfcore_document_t *doc, int page_index, const char
     PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
 }
 
+namespace {
+// This context is scoped to one bridge save on the owning thread. Default
+// QPDFWriter calls (including encryption/linearization) retain upstream behavior.
+class StructureWriterScope;
+thread_local StructureWriterScope* structureWriter = nullptr;
+
+class StructureWriterScope {
+    StructureWriterScope* previous_;
+    libdeflate_compressor* encoder_ = nullptr;
+public:
+    explicit StructureWriterScope(bool enabled) : previous_(structureWriter) {
+        structureWriter = enabled ? this : nullptr;
+    }
+    ~StructureWriterScope() {
+        structureWriter = previous_;
+        if (encoder_) { libdeflate_free_compressor(encoder_); }
+    }
+    StructureWriterScope(StructureWriterScope const&) = delete;
+    StructureWriterScope& operator=(StructureWriterScope const&) = delete;
+
+    bool pack(std::string& bytes) {
+        // Bound additional codec buffers, not qpdf's document/object storage.
+        // Large exceptional streams stay on qpdf's streaming zlib path.
+        if (bytes.empty() || bytes.size() > 8 * 1024 * 1024) { return false; }
+        try {
+            if (!encoder_) { encoder_ = libdeflate_alloc_compressor(10); }
+            if (!encoder_) { return false; }
+            std::string packed(libdeflate_zlib_compress_bound(encoder_, bytes.size()), '\0');
+            size_t n = libdeflate_zlib_compress(encoder_, bytes.data(), bytes.size(),
+                                              packed.data(), packed.size());
+            if (!n) { return false; }
+            packed.resize(n);
+            std::string check(bytes.size(), '\0');
+            uLongf decoded = static_cast<uLongf>(check.size());
+            if (uncompress(reinterpret_cast<Bytef*>(check.data()), &decoded,
+                           reinterpret_cast<Bytef const*>(packed.data()),
+                           static_cast<uLong>(packed.size())) != Z_OK
+                || decoded != bytes.size() || check != bytes) {
+                return false;
+            }
+            bytes.swap(packed);
+            return true;
+        } catch (...) {
+            return false; // never let a fallback allocation abort qpdf's write
+        }
+    }
+};
+} // namespace
+
+// Private hooks used only by the pinned QPDFWriter.cc patch. No PDF parsing,
+// object renumbering, xref widths/predictors, or semantic keys are changed here.
+size_t pdfdownsize_structure_max_objects() {
+    return structureWriter ? 1000 : 100;
+}
+bool pdfdownsize_pack_structure_stream(std::string& bytes) {
+    return structureWriter && structureWriter->pack(bytes);
+}
+
 /* Phase V2-9 (Masterplan §15.6) – finaler Write mit Writer-Optionen.
  *
  * EIN Write statt images.pdf (Standard-Writer) + qpdf-CLI-Struktur-Pass:
@@ -3991,6 +4049,8 @@ int pdfcore_save_with_options(pdfcore_document_t *doc, const char *path,
         // Nie in die Quelldatei schreiben – qpdf liest lazy daraus.
         std::string tmp = std::string(path) + ".pdfcore-tmp";
         {
+            StructureWriterScope structureScope(object_streams_generate && !linearize
+                && !doc->qpdf.isEncrypted() && !Pl_Flate::zopfli_enabled());
             QPDFWriter writer(doc->qpdf);
             writer.setOutputFilename(tmp.c_str());
             if (linearize) { writer.setLinearization(true); }
@@ -11902,7 +11962,30 @@ int const kContentFlateLevel = 10;
 
 /// Gesamtbudget je Auftrag für parallele Kodierung (Eingabepuffer + max.
 /// Ausgabepuffer + Verifikations-/Minify-Arbeitsbereich + Encoder-Zustand).
-size_t const kContentFlateParallelBudgetBytes = 64 * 1024 * 1024;
+constexpr size_t contentFlateBudgetForPhysicalMemory(uint64_t physicalBytes)
+{
+    constexpr uint64_t minimum = 64ULL * 1024 * 1024;
+    constexpr uint64_t maximum = 512ULL * 1024 * 1024;
+    return static_cast<size_t>(std::clamp(physicalBytes / 64, minimum, maximum));
+}
+static_assert(contentFlateBudgetForPhysicalMemory(0) == 64 * 1024 * 1024);
+static_assert(contentFlateBudgetForPhysicalMemory(4ULL << 30) == 64 * 1024 * 1024);
+static_assert(contentFlateBudgetForPhysicalMemory(24ULL << 30) == 384 * 1024 * 1024);
+static_assert(contentFlateBudgetForPhysicalMemory(UINT64_MAX) == 512 * 1024 * 1024);
+
+size_t contentFlateParallelBudgetBytes()
+{
+    static size_t const cached = [] {
+        uint64_t physicalBytes = 0;
+        size_t size = sizeof(physicalBytes);
+        if (sysctlbyname("hw.memsize", &physicalBytes, &size, nullptr, 0) != 0
+            || size != sizeof(physicalBytes)) {
+            physicalBytes = 0; // conservative 64 MiB fallback
+        }
+        return contentFlateBudgetForPhysicalMemory(physicalBytes);
+    }();
+    return cached;
+}
 
 /// Einzelner Stream über dieser dekodierten Grenze läuft direkt seriell,
 /// damit weder Batch-Puffer noch Minify-Token den Speicher aufblähen.
@@ -12330,7 +12413,7 @@ int pdfcore_minify_content_streams_cancellable(
             && !doc->qpdf.isEncrypted() && !Pl_Flate::zopfli_enabled();
 
         int const level = kContentFlateLevel;
-        size_t const memBudget = kContentFlateParallelBudgetBytes;
+        size_t const memBudget = contentFlateParallelBudgetBytes();
         unsigned const pcores = contentFlatePCoreCount();
         size_t const encState = contentFlateEncoderStateBytes(level);
         unsigned maxWorkers = pcores;
@@ -12518,6 +12601,8 @@ int pdfcore_minify_content_streams_cancellable(
                 || (batchMemoryFor(itemDataBytes, inBytes) > memBudget);
 
             if (tooBigForParallel) {
+                // Flush pending input before allocating serial scratch space.
+                if (!flushBatch()) { return PDFCORE_ERR_CANCELLED; }
                 // Großer Einzelstrom (oder serieller Pfad): direkt seriell.
                 std::string minified;
                 if (!minMinifyOne(decoded, minified)) { continue; }

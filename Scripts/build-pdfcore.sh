@@ -16,7 +16,8 @@ source "$(dirname "$0")/vendor-common.sh"
 CORE_SRC="$VENDOR_ROOT/Vendor/pdfcore/src"
 CORE_DEST="$VENDOR_ROOT/Vendor/pdfcore"
 
-QPDF_LIB="$WORK/qpdf-build/libqpdf/libqpdf.a"
+QPDF_UPSTREAM_LIB="$WORK/qpdf-build/libqpdf/libqpdf.a"
+QPDF_LIB="$WORK/qpdf-build/libqpdf/libqpdf-pdfdownsize.a"
 QPDF_HEADERS="$WORK/qpdf-headers"
 ZOPFLI_DIR="$WORK/zopfli-$VENDOR_ARCH"
 
@@ -42,7 +43,7 @@ HB_LIB="$VENDOR_ROOT/Vendor/harfbuzz/lib/libharfbuzz.a"
 LIBDEFLATE_INC="$VENDOR_ROOT/Vendor/libdeflate/include"
 LIBDEFLATE_LIB="$VENDOR_ROOT/Vendor/libdeflate/lib/libdeflate.a"
 
-if [ ! -f "$QPDF_LIB" ] || [ ! -d "$QPDF_HEADERS" ] || [ ! -f "$ZOPFLI_DIR/libzopfli.a" ]; then
+if [ ! -f "$QPDF_UPSTREAM_LIB" ] || [ ! -d "$QPDF_HEADERS" ] || [ ! -f "$ZOPFLI_DIR/libzopfli.a" ]; then
     echo "FEHLER: qpdf-Buildartefakte fehlen unter $WORK."
     echo "        Einmalig 'Scripts/vendor-qpdf.sh' ausführen."
     exit 1
@@ -54,11 +55,45 @@ for lib in "$MOZJPEG_LIB" "$TIFF_LIB" "$JBIG2_LIB" "$LEPT_LIB" "$OPENJP_LIB" "$H
         exit 1
     fi
 done
-require_arm64_only "$QPDF_LIB" "$ZOPFLI_DIR/libzopfli.a" "$MOZJPEG_LIB" \
+require_arm64_only "$QPDF_UPSTREAM_LIB" "$ZOPFLI_DIR/libzopfli.a" "$MOZJPEG_LIB" \
     "$TIFF_LIB" "$JBIG2_LIB" "$LEPT_LIB" "$OPENJP_LIB" "$HB_LIB" "$LIBDEFLATE_LIB"
 
 CLANGXX="$(xcrun --find clang++)"
 SDK_PATH="$(xcrun --show-sdk-path)"
+
+# qpdf's generator caps object streams at 100 members and compresses ObjStm and
+# xref with its streaming zlib. The pinned private patch raises that cap only
+# for pdfcore's non-linearized single-write path and routes those two buffers
+# through the bridge's bounded libdeflate packer. Rebuild the ONE member so a
+# warm vendor tree, a fresh vendor tree, and CI all link the same writer.
+QPDF_SRC="$WORK/qpdf-12.4.0"
+QPDF_PATCH="$CORE_DEST/qpdf-writer.patch"
+if [ ! -f "$QPDF_SRC/libqpdf/QPDFWriter.cc" ]; then
+    echo "FEHLER: qpdf-Quellen fehlen unter $QPDF_SRC." >&2
+    exit 1
+fi
+# Never mutate the shared vendor source/cache: other worktrees may build the
+# upstream writer concurrently. Always apply the pinned patch to a fresh copy.
+QPDF_PATCH_WORK="$(mktemp -d "$WORK/pdfdownsize-writer.XXXXXX")"
+trap 'rm -rf "$QPDF_PATCH_WORK"' EXIT
+mkdir -p "$QPDF_PATCH_WORK/libqpdf"
+cp "$QPDF_SRC/libqpdf/QPDFWriter.cc" "$QPDF_PATCH_WORK/libqpdf/"
+(cd "$QPDF_PATCH_WORK" && patch --batch -p1 < "$QPDF_PATCH") > /dev/null
+echo "→ Kompiliere patched QPDFWriter.cc …"
+QPDF_FLAGS="$WORK/qpdf-build/libqpdf/CMakeFiles/libqpdf_object.dir/flags.make"
+QPDF_CXX="-O3 -DNDEBUG -std=c++20 -arch $VENDOR_ARCH -mmacosx-version-min=$VENDOR_DEPLOYMENT_TARGET -fvisibility=hidden"
+QPDF_DEFINES="-DQPDF_DISABLE_QTC=1"
+if [ -f "$QPDF_FLAGS" ]; then
+    QPDF_CXX="$(sed -n 's/^CXX_FLAGS = //p' "$QPDF_FLAGS")"
+    QPDF_DEFINES="$(sed -n 's/^CXX_DEFINES = //p' "$QPDF_FLAGS")"
+fi
+"$CLANGXX" $QPDF_CXX $QPDF_DEFINES \
+    -I"$QPDF_SRC/include" -I"$QPDF_SRC/libqpdf" -I"$WORK/qpdf-build/libqpdf" \
+    -isystem "$MOZJPEG_INC" -isystem "$ZOPFLI_DIR/include/zopfli" \
+    -c "$QPDF_PATCH_WORK/libqpdf/QPDFWriter.cc" -o "$WORK/QPDFWriter.cc.o"
+cp "$QPDF_UPSTREAM_LIB" "$QPDF_LIB"
+ar -d "$QPDF_LIB" QPDFWriter.cc.o > /dev/null
+ar -r "$QPDF_LIB" "$WORK/QPDFWriter.cc.o" > /dev/null
 
 # Quell-Hash: SHA-256 über pdfcore.cc gefolgt von pdfcore.h. Die Bibliothek
 # meldet ihn über pdfcore_source_hash(); Hygiene-Test und verify-pdfcore.sh
