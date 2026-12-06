@@ -486,6 +486,11 @@ typedef struct pdfcore_dedup_stats {
 int pdfcore_deduplicate_document(pdfcore_document_t *doc,
                                  pdfcore_dedup_stats_t *stats);
 
+/* Same pass, but font dictionaries and their descendants remain untouched.
+ * Used when the caller explicitly disables font optimizations. */
+int pdfcore_deduplicate_document_preserving_fonts(pdfcore_document_t *doc,
+                                                  pdfcore_dedup_stats_t *stats);
+
 /* Phase 5a (Roadmap) – Font-Attribution, Font-Dedup und Unused-Font-GC.
  *
  * Ein Font besteht aus dem Font-Dict (/Type /Font), seinem FontDescriptor

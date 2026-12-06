@@ -1075,10 +1075,12 @@ extension PDFCoreDocument {
     /// Verlustfrei – kein Byte wird neu kodiert, nur Referenzen werden
     /// umgehängt; verwaiste Objekte verwirft der Writer beim Schreiben.
     @discardableResult
-    func deduplicate() throws -> PDFCoreDedupStats {
+    func deduplicate(preservingFonts: Bool = false) throws -> PDFCoreDedupStats {
         gate.lock(); defer { gate.unlock() }
         var stats = pdfcore_dedup_stats_t()
-        let rc = pdfcore_deduplicate_document(handle, &stats)
+        let rc = preservingFonts
+            ? pdfcore_deduplicate_document_preserving_fonts(handle, &stats)
+            : pdfcore_deduplicate_document(handle, &stats)
         guard rc == PDFCORE_OK.rawValue else {
             throw PDFCoreError.checkFailed
         }

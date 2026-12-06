@@ -7482,8 +7482,8 @@ void dedup_protect_page_tree(QPDFObjectHandle const& root,
 
 } // namespace
 
-int pdfcore_deduplicate_document(pdfcore_document_t *doc,
-                                 pdfcore_dedup_stats_t *stats)
+static int deduplicate_document_impl(pdfcore_document_t *doc,
+                                     pdfcore_dedup_stats_t *stats, bool preserveFonts)
 {
     PDFCORE_GUARD_BEGIN
     if (!doc) { return PDFCORE_ERR_OPEN; }
@@ -7516,6 +7516,39 @@ int pdfcore_deduplicate_document(pdfcore_document_t *doc,
         if (root.isIndirect()) { protectedObjects.insert(root.getObjGen()); }
         dedup_protect_page_tree(root.getKey("/Pages"), protectedObjects);
 
+        if (preserveFonts) {
+            // FontPolicy.off also protects fonts from the general fixed-point
+            // deduper. Preserve all descendants (program, CMap, descriptor,
+            // Type3 CharProcs/resources), while unrelated images still dedup.
+            std::set<QPDFObjGen> visited;
+            std::function<void(QPDFObjectHandle, int)> protect =
+                [&](QPDFObjectHandle value, int depth) {
+                    if (depth > 64 || value.isNull()) { return; }
+                    if (value.isIndirect()) {
+                        if (!visited.insert(value.getObjGen()).second) { return; }
+                        protectedObjects.insert(value.getObjGen());
+                    }
+                    if (value.isStream()) { value = value.getDict(); }
+                    if (value.isDictionary()) {
+                        for (auto const& key : value.getKeys()) {
+                            protect(value.getKey(key), depth + 1);
+                        }
+                    } else if (value.isArray()) {
+                        for (auto const& item : value.getArrayAsVector()) {
+                            protect(item, depth + 1);
+                        }
+                    }
+                };
+            for (auto const& object : objects) {
+                if (!object.isDictionary()) { continue; }
+                auto type = object.getKey("/Type");
+                if (type.isName() && (type.getName() == "/Font"
+                    || type.getName() == "/FontDescriptor")) {
+                    protect(object, 0);
+                }
+            }
+        }
+
         int mergedStreams = 0;
         int mergedObjects = 0;
         long long savedBytes = 0;
@@ -7525,6 +7558,7 @@ int pdfcore_deduplicate_document(pdfcore_document_t *doc,
             std::map<QPDFObjGen, QPDFObjectHandle> canonicalByObjGen;
             for (auto const& obj : objects) {
                 QPDFObjGen og = obj.getObjGen();
+                if (protectedObjects.count(og)) { continue; }
                 if (!obj.isStream()) {
                     if (!obj.isDictionary() && !obj.isArray()) { continue; }
                     if (protectedObjects.count(og)) { continue; }
@@ -7582,6 +7616,7 @@ int pdfcore_deduplicate_document(pdfcore_document_t *doc,
             candidates.reserve(objects.size());
             for (auto const& obj : objects) {
                 QPDFObjGen og = obj.getObjGen();
+                if (protectedObjects.count(og)) { continue; }
                 if (obj.isStream()) {
                     QPDFObjectHandle dict = obj.getDict();
                     QPDFObjectHandle type = dict.getKey("/Type");
@@ -7610,6 +7645,7 @@ int pdfcore_deduplicate_document(pdfcore_document_t *doc,
 
                 for (auto const& obj : candidates) {
                     QPDFObjGen og = obj.getObjGen();
+                if (protectedObjects.count(og)) { continue; }
                     if (superseded.count(og)) { continue; }
 
                     if (!obj.isStream()) {
@@ -7760,6 +7796,22 @@ int pdfcore_deduplicate_document(pdfcore_document_t *doc,
     } catch (...) {
         return PDFCORE_ERR_INTERNAL;
     }
+    PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
+}
+
+int pdfcore_deduplicate_document(pdfcore_document_t *doc,
+                                 pdfcore_dedup_stats_t *stats)
+{
+    PDFCORE_GUARD_BEGIN
+    return deduplicate_document_impl(doc, stats, false);
+    PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
+}
+
+int pdfcore_deduplicate_document_preserving_fonts(pdfcore_document_t *doc,
+                                                  pdfcore_dedup_stats_t *stats)
+{
+    PDFCORE_GUARD_BEGIN
+    return deduplicate_document_impl(doc, stats, true);
     PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
 }
 
@@ -8536,6 +8588,7 @@ int pdfcore_font_audit(pdfcore_document_t *doc,
             // seine rohe Größe ist die Schätzbasis.
             QPDFObjectHandle dupFile = font5_file_stream(obj);
             if (!dupFile.isNull()
+                && dupFile.getObjGen() != font5_file_stream(it->second).getObjGen()
                 && countedOrphanedFiles.insert(dupFile.getObjGen()).second) {
                 auto size = fileRawSizeByOg.find(dupFile.getObjGen());
                 if (size != fileRawSizeByOg.end()) {
@@ -15909,6 +15962,8 @@ int pdfcore_convert_type1_fonts(pdfcore_document_t *doc,
                                 int *fontsCandidates,
                                 long long *bytesSavedEstimate)
 {
+    PDFCORE_GUARD_BEGIN
     return pdfcore_convert_type1_fonts_limited(doc, nullptr, fontsConverted, fontsCandidates,
                                                nullptr, bytesSavedEstimate);
+    PDFCORE_GUARD_END(-1)
 }

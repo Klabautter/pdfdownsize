@@ -480,7 +480,7 @@ enum CompressionExecutor {
             let stats = try StageTimer.run(stageTimer, .dedupMs) {
                 try pass("dedup", fallback: PDFCoreDedupStats(
                     mergedStreams: 0, mergedObjects: 0, estimatedBytesSaved: 0)) {
-                    try document.deduplicate()
+                    try document.deduplicate(preservingFonts: plan.fontPolicy == .off)
                 }
             }
             dedupStreams = stats.mergedStreams

@@ -100,7 +100,8 @@ import PDFKit
         #expect(stats.fontObjects == 2)
         #expect(stats.duplicateFontRefsRemoved == 0,
                 Comment(rawValue: "Verschiedene Widths wurden gemergt: \(stats)"))
-        #expect(stats.estimatedBytesSaved == 0)
+        #expect(stats.estimatedBytesSaved == 512,
+                "Identical program bytes may share; different width dictionaries must not")
 
         let out = Self.tempURL("widths")
         defer { try? FileManager.default.removeItem(at: out) }
@@ -273,13 +274,15 @@ import PDFKit
         #expect(outcome.execution.auditedFontObjects == 4,
                 Comment(rawValue: "Inventar unvollständig: "
                     + "\(outcome.execution.auditedFontObjects)"))
-        #expect(outcome.execution.auditedFontFileStreams == 4)
+        #expect(outcome.execution.auditedFontFileStreams == 1,
+                "General dedup already shared the four identical programs")
         #expect(outcome.execution.deduplicatedFontRefs == 3,
                 Comment(rawValue: "Merge unvollständig: "
                     + "\(outcome.execution.deduplicatedFontRefs)"))
-        #expect(outcome.execution.fontEstimatedBytesSaved == 3 * 512,
-                Comment(rawValue: "Schätzung entspricht nicht drei Programmen: "
-                    + "\(outcome.execution.fontEstimatedBytesSaved)"))
+        #expect(outcome.execution.fontEstimatedBytesSaved == 0,
+                "A still-live shared program must not be counted again by font dedup")
+        #expect(outcome.execution.dedupEstimatedBytesSaved >= 3 * 512,
+                "Program savings belong to the preceding general dedup pass")
 
         let core = try PDFCoreDocument(path: out.path)
         #expect(try core.auditFonts().fontObjects == 1)

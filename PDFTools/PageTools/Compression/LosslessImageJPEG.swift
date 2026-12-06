@@ -24,6 +24,10 @@ enum LosslessImageJPEG {
               resource.filters.allSatisfy({ $0 == .flate || $0 == .lzw || $0 == .runLength }),
               !resource.hasDecodeArray,
               resource.pixelColorSpace.allowsLossyReplacement,
+              // Native q95-100 JPEG rarely beats an already compact Flate
+              // diagram. Reject cheaply BEFORE native decode or tile probes.
+              Double(resource.encodedByteCount) >= Double(resource.pixelCount)
+                * Double(resource.pixelColorSpace.componentCount ?? 4) * 0.45,
               graphics || resource.hasSoftMask || isICC3(resource),
               resource.width >= 768 || resource.height >= 768,
               resource.width <= 8192, resource.height <= 8192,

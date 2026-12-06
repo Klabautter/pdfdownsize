@@ -38,7 +38,7 @@ import Testing
             width: 1024, height: 768, bitsPerComponent: 8, colorSpace: space,
             filters: [filter], unknownFilters: [], hasSoftMask: mask,
             hasExplicitMask: false, isImageMask: false,
-            encodedByteCount: 1_000_000, placements: [])
+            encodedByteCount: 2_000_000, placements: [])
     }
 
     @Test func eligibilityIsPresetAndColorSpaceScoped() {
@@ -56,6 +56,15 @@ import Testing
         var decoded = rgb
         decoded.decodeArray = [1, 0, 1, 0, 1, 0]
         #expect(!LosslessImageJPEG.eligible(decoded, options: .smart, graphics: true))
+    }
+
+    @Test func compactFlateIsRejectedBeforeDecode() {
+        let compact = PDFImageResource(objectID: PDFObjectID(objectNumber: 1, generation: 0),
+            width: 1024, height: 768, bitsPerComponent: 8, colorSpace: .deviceRGB,
+            filters: [.flate], unknownFilters: [], hasSoftMask: false,
+            hasExplicitMask: false, isImageMask: false,
+            encodedByteCount: 100_000, placements: [])
+        #expect(!LosslessImageJPEG.eligible(compact, options: .smart, graphics: true))
     }
 
     @Test func missingICCProfileRejectsTrial() throws {
