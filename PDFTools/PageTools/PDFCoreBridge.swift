@@ -1996,49 +1996,38 @@ extension PDFCoreDocument {
     /// `writerTakesEncoded` (Paket B): nur setzen, wenn der nächste Write ein
     /// Single-Write ohne Linearisierung ist. Dann kodiert der C-Kern jeden
     /// geänderten Flate-Strom einmal und der Writer übernimmt die Bytes.
+    ///
+    /// `quantizeVectors` (Stage-2 Impl A): CTM-skalenbewusste Pfad-Koordinaten-
+    /// Quantisierung (0.10 pt `m`/`l`, 0.05 pt `c`/`v`/`y`/`re`). NUR für
+    /// Smart/Klein – Qualität ruft stets mit `false` auf.
     func minifyContentStreams(writerTakesEncoded: Bool = false,
+                              quantizeVectors: Bool = false,
                               isCancelled: (@Sendable () -> Bool)? = nil) throws -> (streams: Int, savedBytes: Int) {
         gate.lock(); defer { gate.unlock() }
-        // RTLD_DEFAULT ((void*)-2) ist in Swift nicht als Makro verfügbar.
-        guard let defaultHandle = UnsafeMutableRawPointer(bitPattern: -2) else {
-            return (0, 0)
-        }
         var streams: Int32 = 0
         var saved: Int64 = 0
         let rc: Int32
-        if let sym = dlsym(defaultHandle, "pdfcore_minify_content_streams_cancellable") {
-            typealias ShouldContinueFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
-            typealias Fn = @convention(c) (OpaquePointer?, Int32, ShouldContinueFn?,
-                                           UnsafeMutableRawPointer?,
-                                           UnsafeMutablePointer<Int32>?,
-                                           UnsafeMutablePointer<Int64>?) -> Int32
-            let fn = unsafeBitCast(sym, to: Fn.self)
-            if let isCancelled {
-                final class CancelBox {
-                    let check: @Sendable () -> Bool
-                    init(_ check: @escaping @Sendable () -> Bool) { self.check = check }
-                }
-                let box = CancelBox(isCancelled)
-                rc = withExtendedLifetime(box) {
-                    fn(handle, writerTakesEncoded ? 1 : 0,
-                       { ctx in
-                           guard let ctx else { return 1 }
-                           let b = Unmanaged<CancelBox>.fromOpaque(ctx).takeUnretainedValue()
-                           return b.check() ? 0 : 1
-                       },
-                       Unmanaged.passUnretained(box).toOpaque(),
-                       &streams, &saved)
-                }
-            } else {
-                rc = fn(handle, writerTakesEncoded ? 1 : 0, nil, nil, &streams, &saved)
+        if let isCancelled {
+            final class CancelBox {
+                let check: @Sendable () -> Bool
+                init(_ check: @escaping @Sendable () -> Bool) { self.check = check }
             }
-        } else if let sym = dlsym(defaultHandle, "pdfcore_minify_content_streams_ex") {
-            typealias Fn = @convention(c) (OpaquePointer?, Int32, UnsafeMutablePointer<Int32>?,
-                                           UnsafeMutablePointer<Int64>?) -> Int32
-            let fn = unsafeBitCast(sym, to: Fn.self)
-            rc = fn(handle, writerTakesEncoded ? 1 : 0, &streams, &saved)
+            let box = CancelBox(isCancelled)
+            rc = withExtendedLifetime(box) {
+                pdfcore_minify_content_streams_v2(
+                    handle, writerTakesEncoded ? 1 : 0, quantizeVectors ? 1 : 0,
+                    { ctx in
+                        guard let ctx else { return 1 }
+                        let b = Unmanaged<CancelBox>.fromOpaque(ctx).takeUnretainedValue()
+                        return b.check() ? 0 : 1
+                    },
+                    Unmanaged.passUnretained(box).toOpaque(),
+                    &streams, &saved)
+            }
         } else {
-            return (0, 0)
+            rc = pdfcore_minify_content_streams_v2(
+                handle, writerTakesEncoded ? 1 : 0, quantizeVectors ? 1 : 0,
+                nil, nil, &streams, &saved)
         }
         if UInt32(bitPattern: rc) == PDFCORE_ERR_CANCELLED.rawValue {
             throw CancellationError()
