@@ -1092,6 +1092,7 @@ enum CandidateGenerator {
             }()
             guard resize != nil || needsColorChange || isWastefulJPEGWithinBudget
                     || customLowerQualityDCT
+                    || CMYKReencode.expandedSmartAllowed(resource: resource, options: options)
                     || (allowsNativeReencode
                         && resource.terminalFilter != .dct
                         && resource.pixelColorSpace.allowsLossyReplacement) else {
@@ -1267,7 +1268,8 @@ enum CandidateGenerator {
             // CalRGB/CalGray gehören dazu: Auch ihre Kalibrierung steht im
             // /ColorSpace und überlebt nur den Flate-Ersatz.
             if resource.pixelColorSpace.requiresLosslessToKeepCalibration,
-               resource.terminalFilter != .dct {
+               resource.terminalFilter != .dct,
+               !CMYKReencode.expandedSmartAllowed(resource: resource, options: options) {
                 let outcome = CompressionPlanner.planLosslessResize(
                     resource: resource, image: targetImage, target: target,
                     grayscale: grayscale)
@@ -1511,7 +1513,7 @@ enum CandidateGenerator {
                 // seitig für jedes behaltene DCT-Bild gefahren und ist der
                 // Race-Gegner des YCCK-Kandidaten. (KEEP selbst wird dann mit
                 // den Originalbytes bewertet – der Repack zählt nur einmal.)
-                if barrier != Int.max {
+                if resource.filters == [.dct], barrier != Int.max {
                     add(kind: .jpegRepack(progressive: true), isLossless: true,
                         data: nil, measurement: nil, runtimeMs: 0, workingBytes: 0,
                         reason: "verlustfreier 6b-Repack des Originals",
@@ -1535,6 +1537,12 @@ enum CandidateGenerator {
                     return
                 } else if case .keep(_, let reason, _) = outcome.0 {
                     keepReason = reason
+                }
+                // Native-size non-DCT inputs used to be KEEP. A failed gate
+                // must not introduce a new Flate/16-bit conversion fallback.
+                if CMYKReencode.expandedSmartAllowed(resource: resource, options: options),
+                   target == PixelSize(width: resource.width, height: resource.height) {
+                    return
                 }
                 guard CMYKReencode.fallsBackToLosslessResize(options: options) else {
                     return

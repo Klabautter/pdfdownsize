@@ -1064,6 +1064,15 @@ struct LibQPDFPixelSource: ImagePixelSource {
         document.imageStreamData(objectID: resource.objectID, decoded: false)
     }
 
+    func cmykGateColorSpace(for resource: PDFImageResource) -> CGColorSpace? {
+        if resource.colorSpace == .deviceCMYK { return CGColorSpaceCreateDeviceCMYK() }
+        guard resource.colorSpace == .iccBased(components: 4),
+              let data = document.imageICCProfile(objectID: resource.objectID),
+              let space = CGColorSpace(iccData: data as CFData),
+              space.model == .cmyk, space.numberOfComponents == 4 else { return nil }
+        return space
+    }
+
     func decodedStreamData(for resource: PDFImageResource) -> Data? {
         document.imageStreamData(objectID: resource.objectID, decoded: true)
     }

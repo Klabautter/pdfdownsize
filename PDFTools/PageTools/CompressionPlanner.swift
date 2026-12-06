@@ -42,6 +42,10 @@ protocol ImagePixelSource: Sendable {
     /// Streams neu. `nil` = nicht lieferbar (Barriere = Originalgröße).
     func decodedStreamData(for resource: PDFImageResource) -> Data?
 
+    /// The actual CMYK profile for the native-detail gate. Missing/invalid
+    /// ICC profiles fail closed; never validate ICCBased(4) as DeviceCMYK.
+    func cmykGateColorSpace(for resource: PDFImageResource) -> CGColorSpace?
+
     /// V2-Maps-Perf – kanonische Dekodier-Ebene für den Raster-Cache
     /// (PixelDecodeCache): Ebene 0 = volle Dekodierung; Quellen mit eigenem
     /// Reduktionsweg (JPX cp_reduce) nennen die Reduktionsstufe. Der Wert
@@ -71,6 +75,10 @@ extension ImagePixelSource {
     func rawImageData(for resource: PDFImageResource) -> Data? { nil }
 
     func decodedStreamData(for resource: PDFImageResource) -> Data? { nil }
+
+    func cmykGateColorSpace(for resource: PDFImageResource) -> CGColorSpace? {
+        resource.colorSpace == .deviceCMYK ? CGColorSpaceCreateDeviceCMYK() : nil
+    }
 
     /// V2-Maps-Perf – kanonische Dekodier-Ebene für den Raster-Cache
     /// (PixelDecodeCache): Ebene 0 = volle Dekodierung; Quellen mit eigenem
@@ -1190,9 +1198,26 @@ enum CompressionPlanner {
         let preset = QualityGatePreset(ssimThreshold: options.ssimThreshold)
         let limits = CMYKReencode.limits(preset: preset)
 
-        for quality in options.qualityLadder.sorted() {
+        let expanded = CMYKReencode.expandedSmartAllowed(resource: resource, options: options)
+        var detail: CMYKReencode.DetailReference?
+        if expanded {
+            guard let space = pixels.cmykGateColorSpace(for: resource),
+                  let reference = CMYKReencode.DetailReference(image: display, colorSpace: space)
+            else { return keep(.cmykGateFailed) }
+            detail = reference
+        }
+
+        // The extra high-quality rungs are only for previously untouched
+        // Flate/JPX CMYK. Do not change the existing DCT ladder or presets.
+        let ladder = expanded ? [0.85, 0.90, 0.95, 0.98] : options.qualityLadder.sorted()
+        for quality in ladder {
             guard let candidate = JPEGEncoder.encodeCMYK(encoderInput, quality: quality),
                   candidate.count < barrier else { continue }
+            if let detail {
+                guard Double(candidate.count) <= Double(barrier) * 0.85,
+                      CMYKReencode.passesDetailGate(reference: detail, candidateJPEG: candidate)
+                else { continue }
+            }
             guard CMYKReencode.passesDisplayGate(displayReference: display,
                                                  candidateJPEG: candidate,
                                                  limits: limits) else { continue }

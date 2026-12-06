@@ -26,6 +26,38 @@ import CoreGraphics
 /// Grenzwert-Testsuite der Matrix bliebe unangetastet.
 enum CMYKReencode {
 
+    /// Smart-only expansion. Keep the existing DCT/Quality/Custom contracts
+    /// untouched. JPX /Decode is ignored by PDF readers, whereas our bitmap
+    /// decoder applies it: do not admit effective JPX Decode arrays here.
+    /// Soft masks are carried unchanged only at native size (including Matte).
+    static func expandedSmartAllowed(resource: PDFImageResource,
+                                     options: ImageCompressionOptions) -> Bool {
+        guard case .adaptive = options.qualityPolicy,
+              QualityGatePreset(ssimThreshold: options.ssimThreshold) == .smart,
+              !options.forceGrayscale,
+              resource.colorSpace == .deviceCMYK
+                || resource.colorSpace == .iccBased(components: 4),
+              resource.filters == [.flate] || resource.filters == [.jpx],
+              resource.unknownFilters.isEmpty,
+              resource.bitsPerComponent == 8 || resource.bitsPerComponent == 16,
+              resource.transformCapability.isSafe,
+              !resource.isImageMask, !resource.hasExplicitMask,
+              !resource.hasColorKeyMask else { return false }
+        if resource.hasEffectiveDecodeArray {
+            // hasInvertingCMYKDecodeArray intentionally recognizes DCT only.
+            // Flate's raw samples need the same numeric inversion, not the
+            // DCT/ImageIO polarity rule used elsewhere in this type.
+            guard resource.terminalFilter == .flate,
+                  resource.bitsPerComponent == 8,
+                  resource.decodeArray.count == 8,
+                  resource.decodeArray.enumerated().allSatisfy({ index, value in
+                      abs(value - (index.isMultiple(of: 2) ? 1 : 0)) <= 1e-6
+                  }) else { return false }
+        }
+        return !resource.hasSoftMask
+            || CompressionPlanner.plannedSize(for: resource, options: options) == nil
+    }
+
     // MARK: - Freischaltung (Planner-Ebene)
 
     /// Darf dieses Bild den kontrollierten CMYK-Re-Encode bestreiten?
@@ -51,6 +83,7 @@ enum CMYKReencode {
     ///   übersetzbar (siehe Polarität).
     static func lossyAllowed(resource: PDFImageResource,
                              options: ImageCompressionOptions) -> Bool {
+        if expandedSmartAllowed(resource: resource, options: options) { return true }
         guard resource.terminalFilter == .dct,
               resource.filters == [.dct],
               resource.unknownFilters.isEmpty,
@@ -189,6 +222,7 @@ enum CMYKReencode {
     /// (Start of Scan), danach folgt Entropiedaten: dort endet der Scan.
     static func adobeTransformByte(_ jpeg: Data) -> Int? {
         let bytes = [UInt8](jpeg)
+        guard bytes.count >= 2, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return nil }
         var i = 2
         while i + 4 < bytes.count {
             guard bytes[i] == 0xFF else { return nil }
@@ -198,6 +232,7 @@ enum CMYKReencode {
                 continue
             }
             let length = Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
+            guard length >= 2, length <= bytes.count - i - 2 else { return nil }
             if marker == 0xEE, length >= 14,
                jpeg.subdata(in: (i + 4)..<(i + 9)) == Data("Adobe".utf8) {
                 return Int(bytes[i + 4 + 11])
@@ -209,6 +244,61 @@ enum CMYKReencode {
     }
 
     // MARK: - Gate
+
+    /// Every native-resolution tile, not a downscaled thumbnail: small map
+    /// labels, decimal points and thin contours must not disappear in a
+    /// 320px overview. Prepare reference samples once for the quality ladder.
+    struct DetailReference {
+        let colorSpace: CGColorSpace
+        let width: Int
+        let height: Int
+        let tiles: [(rect: CGRect, sample: QualityGates.Sample)]
+
+        init?(image: CGImage, colorSpace: CGColorSpace) {
+            guard colorSpace.model == .cmyk,
+                  let interpreted = image.copy(colorSpace: colorSpace) else { return nil }
+            self.colorSpace = colorSpace
+            width = image.width
+            height = image.height
+            var samples: [(CGRect, QualityGates.Sample)] = []
+            for y in stride(from: 0, to: height, by: 256) {
+                for x in stride(from: 0, to: width, by: 256) {
+                    // Shift narrow edge tiles inward: never upscale a sliver.
+                    let rect = CGRect(x: min(x, max(0, width - 256)),
+                                      y: min(y, max(0, height - 256)),
+                                      width: min(256, width), height: min(256, height))
+                    guard let crop = interpreted.cropping(to: rect),
+                          let sample = QualityGates.sample(crop, maxEdge: 256) else { return nil }
+                    samples.append((rect, sample))
+                }
+            }
+            guard !samples.isEmpty else { return nil }
+            tiles = samples
+        }
+    }
+
+    static func passesDetailGate(reference: DetailReference, candidateJPEG: Data) -> Bool {
+        guard adobeTransformByte(candidateJPEG) == 2,
+              let decoded = ImageResampler.decodeJPEG(candidateJPEG),
+              let display = ImageResampler.invertedCMYK(decoded),
+              display.width == reference.width, display.height == reference.height,
+              let interpreted = display.copy(colorSpace: reference.colorSpace) else { return false }
+        let policy = QualityGatePolicy(globalSSIM: 0.985, p05TileSSIM: 0.97,
+                                       edgeWeightedScore: 0.98, textRegionScore: 0.98,
+                                       maxDeltaE76: 1.0)
+        for tile in reference.tiles {
+            guard let crop = interpreted.cropping(to: tile.rect),
+                  let sample = QualityGates.sample(crop, maxEdge: 256),
+                  let measured = QualityGates.measure(reference: tile.sample, candidate: sample),
+                  let worst = measured.tileSSIMs.min(), worst >= 0.95,
+                  let delta = maxTileDeltaE76(reference: tile.sample, candidate: sample),
+                  delta <= 3.0 else { return false }
+            if case .fail = QualityGates.qualityVerdict(policy: policy, measurement: measured) {
+                return false
+            }
+        }
+        return true
+    }
 
     /// Prüft einen CMYK-JPEG-Kandidaten gegen die CMYK-Referenz (beide
     /// Seiten gehen durch dieselbe RGB-Render-Stichprobe). `false` heißt:
