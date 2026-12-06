@@ -629,7 +629,9 @@ enum PDFValidator {
     /// seriell; jede Seite ist aber unabhängig (eigene CGPDFDocument-
     /// Instanzen je Seite, keine geteilten Zustände). Drei Seiten halten bei
     /// 12-MP-Plakaten rund 300 MB – derselbe Rahmen wie die Snapshot-Worker.
-    static let renderSampleWorkers = 3
+    /// Seit Stage 3 aus dem prozessweiten `HardwareBudgetProfile`
+    /// (8 GiB → 2, ab 16 GiB → 3).
+    static let renderSampleWorkers = HardwareBudgetProfile.current.validatorRenderWorkers
 
     /// Rendert und misst die Stichprobenseiten – läuft im Hilfsprozess
     /// (`ProbeMode`). nil, wenn sich eines der Dokumente nicht öffnen lässt.

@@ -750,6 +750,22 @@ enum CompressionPlanner {
             let picks = (0..<Self.sampleSize).map { members[$0 * members.count / Self.sampleSize] }
             let sampled: [CandidateGenerator.Generated]
             if let scheduler = parallelScheduler, let slots = parallelSlots, picks.count > 1 {
+                // Stage 3 (audubon RSS): the eight C3 samples used to run all at
+                // once (8 × full ladder with anchor, prepared RGB and decoder
+                // scratch, ~2.2 GiB on audubon). Admission now follows the shared
+                // HardwareBudgetProfile: pixel budget ÷ (live-graph factor ×
+                // largest sample estimate), capped by the image workers.
+                let largestEstimate = picks.map { pick -> Int64 in
+                    let resource = resources[pick]
+                    return PixelWorkScheduler.estimatedWorkingBytes(
+                        source: PixelSize(width: resource.width, height: resource.height),
+                        target: CompressionPlanner.plannedSize(for: resource,
+                                                                options: imageOptions)
+                            ?? PixelSize(width: resource.width, height: resource.height))
+                }.max() ?? 0
+                let samplingSlots = DispatchSemaphore(
+                    value: Self.c3SamplingConcurrency(estimatedJobBytes: largestEstimate,
+                                                      budgetBytes: scheduler.budgetBytes))
                 let group = DispatchGroup()
                 let lock = NSLock()
                 nonisolated(unsafe) var caught: Error?
@@ -770,11 +786,16 @@ enum CompressionPlanner {
                                                                 options: imageOptions)
                             ?? PixelSize(width: resource.width, height: resource.height))
                     group.enter()
+                    samplingSlots.wait()
                     slots.wait()
-                    let lease = scheduler.acquireBlocking(bytes: estimate)
+                    let lease = scheduler.acquireBlocking(
+                        bytes: Self.admissionBytes(forEstimate: estimate, resource: resource))
                     DispatchQueue(label: "pdftools.sample.\(pick)",
                                   qos: .userInitiated).async {
-                        defer { slots.signal(); group.leave(); lease.release() }
+                        defer {
+                            slots.signal(); samplingSlots.signal()
+                            group.leave(); lease.release()
+                        }
                         ParallelWork.Slots.enter()
                         defer { ParallelWork.Slots.leave() }
                         do {
@@ -899,7 +920,8 @@ enum CompressionPlanner {
                     ?? PixelSize(width: resource.width, height: resource.height))
             group.enter()
             slots.wait()
-            let lease = scheduler.acquireBlocking(bytes: estimate)
+            let lease = scheduler.acquireBlocking(
+                bytes: Self.admissionBytes(forEstimate: estimate, resource: resource))
             // Eigene serielle Queue je Job: Serielle Queues laufen auf dem
             // Overcommit-Pool. `DispatchQueue.global()` ist non-overcommit und
             // teilt sich die Breite mit dem Swift-Concurrency-Pool – blockieren
@@ -937,6 +959,38 @@ enum CompressionPlanner {
     /// Masterplan C3 – Stichproben-Leiter.
     static let sampleGroupThreshold = 40
     static let sampleSize = 8
+
+    /// Stage 3: scheduler reservation for one candidate job. Large rasters
+    /// (≥ `liveGraphThresholdBytes` estimated) reserve their real live graph
+    /// (`HardwareBudgetProfile.c3LiveGraphFactor ×` the formula: anchor,
+    /// prepared RGB, candidate decode and quality arrays are not in the
+    /// formula), so e.g. eight 8-MP book pages no longer run at once on a
+    /// 24 GiB Mac. Small images keep the plain estimate and full parallelism.
+    static let liveGraphThresholdBytes: Int64 = 64 * 1024 * 1024
+
+    static func admissionBytes(forEstimate estimate: Int64,
+                               resource: PDFImageResource? = nil) -> Int64 {
+        guard estimate >= liveGraphThresholdBytes else { return estimate }
+        // OpenJPEG decodes into int32 planes per component at full size
+        // (audubon page: 2179×3694×3×4 ≈ 92 MiB) before the RGBA raster exists.
+        var decoderScratch: Int64 = 0
+        if let resource, resource.terminalFilter == .jpx {
+            let comps = Int64(max(1, resource.pixelColorSpace.componentCount ?? 3))
+            decoderScratch = Int64(max(0, resource.pixelCount)) * comps * 4
+        }
+        return estimate * HardwareBudgetProfile.c3LiveGraphFactor + decoderScratch
+    }
+
+    /// Stage 3: concurrent C3 group samples admitted by the shared
+    /// `HardwareBudgetProfile` (image workers, and the scheduler budget divided
+    /// by the inflated live graph of one full candidate ladder).
+    static func c3SamplingConcurrency(estimatedJobBytes: Int64,
+                                      budgetBytes: Int64,
+                                      profile: HardwareBudgetProfile = .current) -> Int {
+        let perJob = max(1, estimatedJobBytes) * HardwareBudgetProfile.c3LiveGraphFactor
+        let admitted = Int(max(1, budgetBytes / perJob))
+        return max(1, min(sampleSize, profile.maxImageWorkers, admitted))
+    }
     static let sampleMinimumGain = 0.03
 
     // MARK: - Bilevel-Race (Phase 2b)

@@ -121,7 +121,7 @@ import Foundation
         let gb: UInt64 = 1024 * 1024 * 1024
         let tier = PixelWorkScheduler.resolvedBudget(optionsBytes: 0, env: [:],
                                                      physicalMemory: 8 * gb)
-        #expect(tier == 512 * mb, "8 GB Arbeitsspeicher → 512 MB")
+        #expect(tier == 384 * mb, "8 GB Arbeitsspeicher → 384 MB (HardwareBudgetProfile)")
         let option = PixelWorkScheduler.resolvedBudget(
             optionsBytes: 512 * mb, env: [:])
         #expect(option == 512 * mb, "Ohne Env gilt die Option")
@@ -136,13 +136,14 @@ import Foundation
     /// laufen ungedeckelt, (3) die Zwischenwerte skalieren nicht.
     @Test func budgetFolgtDemArbeitsspeicherInGrenzen() {
         let gb: UInt64 = 1024 * 1024 * 1024
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 2 * gb) == 256 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 4 * gb) == 256 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 8 * gb) == 512 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 16 * gb) == 1024 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 24 * gb) == 1536 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 32 * gb) == 2048 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 128 * gb) == 2048 * mb)
+        // Stage 3: das aktive Pixelbudget des HardwareBudgetProfile.
+        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 2 * gb) == 128 * mb)
+        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 4 * gb) == 192 * mb)
+        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 8 * gb) == 384 * mb)
+        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 16 * gb) == 768 * mb)
+        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 24 * gb) == 1280 * mb)
+        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 32 * gb) == 1664 * mb)
+        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 128 * gb) == 7168 * mb)
     }
 
     @Test func schaetzformelIstDeterministischUndBegruendet() {

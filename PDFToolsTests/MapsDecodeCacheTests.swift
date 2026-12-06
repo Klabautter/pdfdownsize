@@ -457,23 +457,16 @@ import CoreGraphics
         let config = PixelDecodeCache.Config.resolved(env:
             ["PDFTOOLS_DECODE_CACHE_BUDGET": "33554432"])
         #expect(config.budgetBytes == 32 * 1_048_576)
-        // Masterplan C5 (3954a63) hat die Vorgabe bewusst geändert: ein
-        // Viertel des Pixel-Budgets statt fest 192 MB (N12). Das Pixel-Budget
-        // ist ein Sechzehntel des Arbeitsspeichers, mindestens 256 MB, höchstens
-        // 2 GB – hier mit den Zahlen des Plans gerechnet, nicht mit dem
-        // Ausdruck des Produktivcodes (N28).
+        // Stage 3: Vorgabe ist das Cachebudget des prozessweiten
+        // HardwareBudgetProfile (8 GiB → 64 MiB … 64 GiB → 512 MiB), hier mit
+        // den Zahlen der Tabelle gerechnet, nicht mit dem Produktivausdruck (N28).
         let mb: Int64 = 1_048_576
-        let pixelBudget: Int64
-        if let raw = ProcessInfo.processInfo.environment["PDFTOOLS_PIXEL_BUDGET"], let bytes = Int64(raw), bytes > 0 {
-            pixelBudget = bytes
-        } else {
-            let share = Int64(ProcessInfo.processInfo.physicalMemory / 16)
-            pixelBudget = min(max(share, 256 * mb), 2048 * mb)
-        }
-        #expect(PixelDecodeCache.Config.resolved(env: [:]).budgetBytes == pixelBudget / 4)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 8 << 30) / 4 == 128 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 2 << 30) / 4 == 64 * mb)
-        #expect(PixelWorkScheduler.defaultBudget(physicalMemory: 128 << 30) / 4 == 512 * mb)
+        #expect(PixelDecodeCache.Config.resolved(env: [:]).budgetBytes
+                == HardwareBudgetProfile.current.decodeCacheBytes)
+        #expect(PixelDecodeCache.Config.resolved(env: ["PDFTOOLS_HW_PROFILE_GIB": "8"]).budgetBytes
+                == 64 * mb)
+        #expect(PixelDecodeCache.Config.resolved(env: ["PDFTOOLS_HW_PROFILE_GIB": "64"]).budgetBytes
+                == 512 * mb)
     }
 
     // MARK: - 4) Ressourcen-Grenze

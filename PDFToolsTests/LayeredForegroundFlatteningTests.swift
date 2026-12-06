@@ -29,8 +29,10 @@ import PDFKit
 
     private static func makeLayeredScanPDF(coloredDiagram: Bool,
                                            useExplicitMask: Bool = false,
-                                           maskOverride: MaskOverride = .none) throws -> URL {
-        let fgW = 240, fgH = 320
+                                           maskOverride: MaskOverride = .none,
+                                           fgSize: (width: Int, height: Int) = (240, 320),
+                                           scanNoise: Bool = false) throws -> URL {
+        let fgW = fgSize.width, fgH = fgSize.height
         let bgW = 80, bgH = 107
 
         // Background: uniform warm paper RGB(242, 236, 220).
@@ -65,18 +67,19 @@ import PDFKit
                         fp[o + 1] = 66 + jitter
                         fp[o + 2] = 48 + jitter
 
-                        // Draw regular stroke rows.
-                        let inBand = y >= 30 && y < 290 && (y % 18) < 6 && x >= 24 && x < 216
-                            && ((x / 12) % 3 != 2)
+                        // Draw regular stroke rows (layout in 240×320 units).
+                        let ux = x * 240 / fgW, uy = y * 320 / fgH
+                        let inBand = uy >= 30 && uy < 290 && (uy % 18) < 6 && ux >= 24 && ux < 216
+                            && ((ux / 12) % 3 != 2)
                         if inBand {
                             if coloredDiagram {
-                                if y < 110 {
+                                if uy < 110 {
                                     // Vivid red diagram band
                                     fp[o] = 210; fp[o + 1] = 28; fp[o + 2] = 24
-                                } else if y < 190 {
+                                } else if uy < 190 {
                                     // Vivid blue diagram band
                                     fp[o] = 24; fp[o + 1] = 62; fp[o + 2] = 195
-                                } else if y < 250 {
+                                } else if uy < 250 {
                                     // Vivid yellow diagram band
                                     fp[o] = 225; fp[o + 1] = 195; fp[o + 2] = 20
                                 }
@@ -86,6 +89,16 @@ import PDFKit
                                 mp[y * rowBytes + (x >> 3)] &= ~bit
                             } else {
                                 mp[y * rowBytes + (x >> 3)] |= bit
+                            }
+                        }
+                        if scanNoise {
+                            // Deterministic scanner noise on every foreground pixel
+                            // (also the don't-care area under the mask).
+                            var h = UInt32(truncatingIfNeeded: o &* 2654435761)
+                            h ^= h >> 13
+                            for k in 0..<3 {
+                                let n = Int((h >> (k * 8)) & 0x0F) - 8
+                                fp[o + k] = UInt8(clamping: Int(fp[o + k]) + n)
                             }
                         }
                     }
@@ -290,8 +303,8 @@ import PDFKit
     @Test func workerConcurrencyIsBoundedByPhysicalRAM() {
         let gb: UInt64 = 1024 * 1024 * 1024
         #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 8 * gb, activeProcessors: 10) == 2)
-        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 16 * gb, activeProcessors: 10) == 3)
-        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 24 * gb, activeProcessors: 10) == 4)
+        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 16 * gb, activeProcessors: 10) == 4)
+        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 24 * gb, activeProcessors: 10) == 6)
         #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 24 * gb, activeProcessors: 2) == 1)
         #expect(LayeredForegroundFlattener.fallbackWorkerConcurrency(physicalMemoryBytes: 8 * gb, activeProcessors: 10) == 1)
         #expect(LayeredForegroundFlattener.fallbackWorkerConcurrency(physicalMemoryBytes: 16 * gb, activeProcessors: 10) == 2)
@@ -480,5 +493,156 @@ import PDFKit
         #expect(!LayeredForegroundFlattener.isFullyOpaqueRGBA([]))
         #expect(!LayeredForegroundFlattener.isFullyOpaqueRGBA([0, 0, 0, 255, 0, 0, 0, 254]))
         #expect(LayeredForegroundFlattener.isFullyOpaqueRGBA([0, 0, 0, 255, 9, 9, 9, 255]))
+    }
+}
+
+// MARK: - Stage 3 M1: multi-colour foreground downsample (Smart only)
+
+extension LayeredForegroundFlatteningTests {
+
+    private static let m1Size = (width: 1440, height: 1920)
+
+    private static func smartPlan(_ input: URL, label: String,
+                                  mode: CompressionMode = .smart) throws -> (CompressionPipeline.Outcome, URL) {
+        let out = tempURL(label)
+        let opts = CompressionOptions.make(mode: mode, customConfig: nil,
+                                           stripMetadata: false, linearize: false)
+        return (try CompressionPipeline.run(inputURL: input, outputURL: out, options: opts), out)
+    }
+
+    private static func m1Descriptor(_ outcome: CompressionPipeline.Outcome) -> FlattenForegroundDescriptor? {
+        for action in outcome.plan.actions {
+            if case .mrc(_, let desc, _, _) = action,
+               let fg = desc.flattenedForeground, fg.isDownsampledRaster { return fg }
+        }
+        return nil
+    }
+
+    @Test func multiColorForegroundIsDownsampledInSmartWithColourPreserved() throws {
+        let input = try Self.makeLayeredScanPDF(coloredDiagram: true, fgSize: Self.m1Size,
+                                                scanNoise: true)
+        defer { try? FileManager.default.removeItem(at: input) }
+        let sourceFG = try #require(try PDFCoreDocument(path: input.path).imageResources()
+            .first { $0.hasSoftMask })
+
+        let (outcome, out) = try Self.smartPlan(input, label: "m1-smart")
+        defer { try? FileManager.default.removeItem(at: out) }
+        let m1 = try #require(Self.m1Descriptor(outcome), "Smart must downsample the multi-colour FG")
+        #expect(m1.downsampledWidth == 360 || m1.downsampledWidth == 480)
+        #expect(m1.jpegQualityPercent != nil)
+
+        let fg = try #require(try PDFCoreDocument(path: out.path).imageResources()
+            .first { $0.hasSoftMask })
+        #expect(fg.width == m1.downsampledWidth && fg.height == m1.downsampledHeight,
+                "Reduced FG must keep its 1-bit /SMask")
+        #expect(fg.filters == [.dct])
+        #expect(fg.encodedByteCount < sourceFG.encodedByteCount, "Per-stream never-grow")
+
+        // The written JPEG decodes in CoreGraphics at the reduced size.
+        let doc = try PDFCoreDocument(path: out.path)
+        let raw = try #require(doc.imageStreamData(objectID: fg.objectID, decoded: false))
+        let decoded = try #require(ImageResampler.decodeJPEG(raw))
+        #expect(decoded.width == fg.width && decoded.height == fg.height)
+
+        // Full-page render QA (PDFKit, independent of the layer-space QA).
+        let qa = try #require(MRCPageQA.measure(sourceURL: input, outputURL: out, pageIndex: 0))
+        #expect(qa.globalSSIM >= 0.99, "M1 page SSIM \(qa.globalSSIM)")
+        #expect((qa.peakDeltaE76 ?? 0) <= QualityGatePolicy.peakDeltaE76Floor,
+                "Red/blue/yellow diagram colours must survive (peak ΔE \(qa.peakDeltaE76 ?? -1))")
+    }
+
+    @Test func multiColorDownsampleNeverRunsInQuality() throws {
+        let input = try Self.makeLayeredScanPDF(coloredDiagram: true, fgSize: Self.m1Size,
+                                                scanNoise: true)
+        defer { try? FileManager.default.removeItem(at: input) }
+        let (outcome, out) = try Self.smartPlan(input, label: "m1-quality", mode: .quality)
+        defer { try? FileManager.default.removeItem(at: out) }
+        #expect(Self.m1Descriptor(outcome) == nil)
+        // (The regular lossless resize ladder may still shrink the image in
+        // Quality; it never becomes an M1 reduced JPEG under the mask.)
+        #expect(!outcome.plan.candidateSets.flatMap(\.candidates)
+            .contains { $0.id.rawValue.hasPrefix("fg-downsample-") })
+    }
+
+    @Test func multiColorDownsampleFailsClosedOnBadMasks() throws {
+        for override in [MaskOverride.empty, .full, .brokenJBIG2] {
+            let input = try Self.makeLayeredScanPDF(coloredDiagram: true, maskOverride: override,
+                                                    fgSize: Self.m1Size, scanNoise: true)
+            defer { try? FileManager.default.removeItem(at: input) }
+            let (outcome, out) = try Self.smartPlan(input, label: "m1-badmask")
+            defer { try? FileManager.default.removeItem(at: out) }
+            #expect(Self.m1Descriptor(outcome) == nil, "mask \(override) must stay KEEP")
+            #expect(!outcome.plan.candidateSets.flatMap(\.candidates)
+                .contains { $0.id.rawValue.hasPrefix("fg-downsample-") })
+        }
+    }
+
+    @Test func multiColorTargetSizeRespectsMinimumEdge() {
+        let t = LayeredForegroundFlattener.multiColorTargetSize(width: 2214, height: 2848, divisor: 4)
+        #expect(t?.width == 554 && t?.height == 712)
+        #expect(LayeredForegroundFlattener.multiColorTargetSize(width: 240, height: 320, divisor: 4) == nil)
+        #expect(LayeredForegroundFlattener.multiColorTargetSize(width: 240, height: 320, divisor: 3)?
+            .width == 80)
+        #expect(LayeredForegroundFlattener.multiColorTargetSize(width: 100, height: 100, divisor: 1) == nil)
+    }
+
+    @Test func pushPullFillKeepsInkAndFillsDontCareSmoothly() {
+        // 4×2 grid: two red ink cells left, two blue right, noisy don't-care rest.
+        let w = 4, h = 2
+        var rgb = [UInt8](repeating: 0, count: w * h * 3)
+        var ink = [UInt32](repeating: 0, count: w * h)
+        func set(_ i: Int, _ c: (UInt8, UInt8, UInt8), inked: Bool) {
+            rgb[i * 3] = c.0; rgb[i * 3 + 1] = c.1; rgb[i * 3 + 2] = c.2
+            ink[i] = inked ? 3 : 0
+        }
+        set(0, (220, 20, 20), inked: true)
+        set(4, (220, 20, 20), inked: true)
+        set(3, (20, 40, 200), inked: true)
+        set(7, (20, 40, 200), inked: true)
+        for i in [1, 2, 5, 6] { set(i, (UInt8(i * 37), 255, UInt8(i * 11)), inked: false) }
+        let out = LayeredForegroundFlattener.pushPullFill(rgb: rgb, ink: ink, width: w, height: h,
+                                                          components: 3)
+        // Ink cells are untouched.
+        for i in [0, 3, 4, 7] { #expect(Array(out[i * 3..<i * 3 + 3]) == Array(rgb[i * 3..<i * 3 + 3])) }
+        // Don't-care cells take ink-derived colours (green channel no longer 255).
+        for i in [1, 2, 5, 6] { #expect(out[i * 3 + 1] < 100) }
+        // Left neighbour of red is reddish, right neighbour of blue is bluish.
+        #expect(out[1 * 3] > out[1 * 3 + 2])
+        #expect(out[2 * 3 + 2] > out[2 * 3])
+    }
+
+    @Test func multiColorPayloadIsDecodableJPEGAtTargetSize() throws {
+        let w = 96, h = 72
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        var ink = [UInt32](repeating: 0, count: w * h)
+        for y in 0..<h { for x in 0..<w where (y / 6) % 2 == 0 {
+            let i = y * w + x
+            rgba[i * 4] = x < w / 2 ? 210 : 24; rgba[i * 4 + 1] = 28; rgba[i * 4 + 2] = x < w / 2 ? 24 : 195
+            ink[i] = 9
+        } }
+        let cells = LayeredForegroundFlattener.MaskCellGrid(
+            width: w, height: h, ink: ink,
+            xCount: [UInt32](repeating: 3, count: w), yCount: [UInt32](repeating: 3, count: h))
+        let data = try #require(LayeredForegroundFlattener.encodeMultiColorPayload(
+            foregroundRGBA: rgba, cells: cells, components: 3, quality: 50, backend: .mozjpeg))
+        #expect(data.starts(with: [0xFF, 0xD8]))
+        let image = try #require(ImageResampler.decodeJPEG(data))
+        #expect(image.width == w && image.height == h)
+    }
+
+    @Test func descriptorStaysBackwardCompatible() throws {
+        let solid = FlattenForegroundDescriptor(pageIndex: 3, components: 3, red: 1, green: 2, blue: 3,
+                                                inkSpreadDeltaEP99: 1, inkFraction: 0.1,
+                                                decodeApplied: false)
+        #expect(!solid.isDownsampledRaster)
+        let data = try JSONEncoder().encode(solid)
+        let back = try JSONDecoder().decode(FlattenForegroundDescriptor.self, from: data)
+        #expect(back == solid)
+        var raster = solid
+        raster.downsampledWidth = 554; raster.downsampledHeight = 712; raster.jpegQualityPercent = 50
+        #expect(raster.isDownsampledRaster)
+        let rback = try JSONDecoder().decode(FlattenForegroundDescriptor.self,
+                                             from: try JSONEncoder().encode(raster))
+        #expect(rback == raster && rback != solid)
     }
 }
