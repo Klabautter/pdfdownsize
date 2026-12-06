@@ -18,8 +18,11 @@ import Foundation
 // Die Bracketed Search hält je Stufe nur eine Referenz (autoreleasepool je
 // Runge), der Sample-Term deckt die Messpuffer konservativ ab.
 //
-// Budget: ein Sechzehntel des Arbeitsspeichers, mindestens 256 MB, höchstens
-// 2 GB (8 GB → 512 MB, 16 GB → 1 GB, 24 GB → 1,5 GB). Bis 2026-10-13 fest
+// Budget (seit Stage 3, 2026-12-06): `HardwareBudgetProfile.activePixelBudgetBytes`
+// (8 GiB → 384 MiB, 16 GiB → 768 MiB, 24 GiB → 1,280 MiB, 32 GiB → 1,664 MiB,
+// 64 GiB → 3,584 MiB) – EIN prozessweites Profil statt eines eigenen
+// RAM-Sechzehntels neben Cache, Flattener und Validator. Davor: ein
+// Sechzehntel des Arbeitsspeichers (256 MB … 2 GB). Bis 2026-10-13 fest
 // 256 MB: Bei 12-Megapixel-Fotos (≈ 56 MB je Job) liefen damit nur vier Jobs
 // gleichzeitig, auf einem Rechner mit 10 Kernen und 24 GB blieb mehr als die
 // Hälfte der Kerne liegen (medium.pdf, Smart: 5,8 s bei 256 MB, 4,8 s bei
@@ -32,8 +35,10 @@ import Foundation
 // er begrenzt ausschließlich pure Pixelarbeit (decode/resize/encode/measure).
 final class PixelWorkScheduler: @unchecked Sendable {
 
-    /// Obergrenze gleichzeitig AKTIVER Jobs (kein unbounded Spawn).
-    static let maximumActiveJobs = min(ProcessInfo.processInfo.activeProcessorCount, 8)
+    /// Obergrenze gleichzeitig AKTIVER Jobs (kein unbounded Spawn): die
+    /// Bild-Worker des prozessweiten `HardwareBudgetProfile`
+    /// (8 GiB → 2, 16 GiB → 4, 24 GiB → min(Kerne − 2, 8), darüber Kerne − 2).
+    static let maximumActiveJobs = HardwareBudgetProfile.current.maxImageWorkers
 
     let budgetBytes: Int64
 
@@ -60,11 +65,13 @@ final class PixelWorkScheduler: @unchecked Sendable {
     /// Dokumente (`CompressionConcurrency`) – zusammen also ein Achtel.
     static let memoryShareDivisor: UInt64 = 16
 
-    /// Budget ohne Option und Umgebung: am Arbeitsspeicher gemessen, in den
-    /// Grenzen `minimumDefaultBudget` … `maximumDefaultBudget`.
-    static func defaultBudget(physicalMemory: UInt64) -> Int64 {
-        let share = Int64(clamping: physicalMemory / memoryShareDivisor)
-        return min(max(share, minimumDefaultBudget), maximumDefaultBudget)
+    /// Budget ohne Option und Umgebung: das aktive Pixelbudget des
+    /// `HardwareBudgetProfile` für diesen Arbeitsspeicher.
+    static func defaultBudget(physicalMemory: UInt64,
+                              activeProcessors: Int = ProcessInfo.processInfo.activeProcessorCount)
+        -> Int64 {
+        HardwareBudgetProfile.make(physicalMemoryBytes: physicalMemory,
+                                   activeProcessors: activeProcessors).activePixelBudgetBytes
     }
 
     /// Option, Env-Überschreibung (PDFTOOLS_PIXEL_BUDGET in Bytes), sonst
@@ -77,6 +84,11 @@ final class PixelWorkScheduler: @unchecked Sendable {
             return bytes
         }
         if optionsBytes > 0 { return optionsBytes }
+        // Simulated profile (PDFTOOLS_HW_PROFILE_GIB) applies to the default too.
+        if env["PDFTOOLS_HW_PROFILE_GIB"] != nil {
+            return HardwareBudgetProfile.resolved(env: env, physicalMemory: physicalMemory)
+                .activePixelBudgetBytes
+        }
         return defaultBudget(physicalMemory: physicalMemory)
     }
 

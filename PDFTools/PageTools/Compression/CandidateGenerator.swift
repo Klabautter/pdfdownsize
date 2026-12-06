@@ -367,7 +367,10 @@ enum BracketedJPEGSearch {
         /// die größeren Stufen.
         let anchorBytes: Int
         let encodedData: Data
-        let decodedImage: CGImage
+        // Stage 3 (audubon RSS): the decoded anchor raster is NOT retained.
+        // It used to stay pinned for the whole ladder of every concurrent job;
+        // the one reuse (full-pass q75 at the target raster) now decodes
+        // `encodedData` again – identical bytes, identical pixels.
 
         /// `image` ist das Bild auf Zielgröße, `sample` die feine
         /// Originalstichprobe; `nil`, wenn der Anker nicht messbar ist.
@@ -382,7 +385,6 @@ enum BracketedJPEGSearch {
             self.anchor = anchor
             self.anchorBytes = data.count
             self.encodedData = data
-            self.decodedImage = decoded
         }
 
         func admits(_ decoded: CGImage) -> Bool {
@@ -427,7 +429,7 @@ enum BracketedJPEGSearch {
         guard let data = cachedAnchor?.encodedData ?? ImageResampler.encodeJPEG(reference, quality: quality,
                                                    backend: backend, prepared: prepared,
                                                    mozjpegMode: mozjpegMode),
-              let decoded = cachedAnchor?.decodedImage ?? ImageResampler.decodeJPEG(data) else { return nil }
+              let decoded = ImageResampler.decodeJPEG(data) else { return nil }
         let comparison = ImageResampler.resize(decoded,
             to: PixelSize(width: evaluator.reference.width,
                           height: evaluator.reference.height), components: 3)

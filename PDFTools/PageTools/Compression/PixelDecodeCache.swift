@@ -40,20 +40,26 @@ import CoreGraphics
 //               die Dekodierung selbst geschieht außerhalb (im Ruf des Job).
 //
 // Das Budget ist konfigurierbar (PDFTOOLS_DECODE_CACHE_BUDGET in Bytes,
-// Muster wie PDFTOOLS_PIXEL_BUDGET des Schedulers). Default: ein Viertel
-// des Scheduler-Budgets (Masterplan C5).
-final class PixelDecodeCache: @unchecked Sendable {
+// Muster wie PDFTOOLS_PIXEL_BUDGET des Schedulers). Default seit Stage 3:
+// `HardwareBudgetProfile.decodeCacheBytes` (8 GiB → 64 MiB, 16 → 128, 24 → 192,
+// 32 → 256, 64 → 512 MiB). macOS-Speicherdruck (`MemoryPressureRelay`) trimmt
+// den Cache: `.warning` auf die Hälfte des Budgets, `.critical` vollständig.
+// Bereits entnommene Raster bleiben bei ihren Haltern gültig.
+final class PixelDecodeCache: @unchecked Sendable, MemoryPressureTrimmable {
 
     struct Config: Sendable {
-        /// Masterplan C5: ein Viertel des Pixel-Budgets statt fest 192 MB –
-        /// auf 8 GB kleiner (128 MB), auf großen Macs mehr Treffer. Vorher lag
-        /// der Cache unabhängig neben einem Scheduler mit bis zu 2 GB.
-        var budgetBytes: Int64 = PixelWorkScheduler.resolvedBudget() / 4
+        /// Stage 3: Cachebudget des prozessweiten `HardwareBudgetProfile`
+        /// (vorher ein Viertel des Pixel-Budgets = 384 MB auf 24 GB, das neben
+        /// dem Scheduler nicht mitgezählt wurde).
+        var budgetBytes: Int64 = HardwareBudgetProfile.current.decodeCacheBytes
 
         /// Env-Überschreibung (Bytes) – Muster der Scheduler-Budgets.
         static func resolved(env: [String: String] = ProcessInfo.processInfo.environment)
             -> Config {
             var config = Config()
+            if env["PDFTOOLS_HW_PROFILE_GIB"] != nil {
+                config.budgetBytes = HardwareBudgetProfile.resolved(env: env).decodeCacheBytes
+            }
             if let raw = env["PDFTOOLS_DECODE_CACHE_BUDGET"]?
                 .trimmingCharacters(in: .whitespaces),
                let bytes = Int64(raw), bytes > 0 {
@@ -84,11 +90,47 @@ final class PixelDecodeCache: @unchecked Sendable {
     private(set) var evictions = 0
     private(set) var peakCachedBytes: Int64 = 0
 
-    init(config: Config = .resolved()) {
+    init(config: Config = .resolved(), observesMemoryPressure: Bool = true) {
         self.config = config
+        if observesMemoryPressure {
+            MemoryPressureRelay.shared.register(self)
+        }
     }
 
-    deinit { removeAll() }
+    deinit {
+        MemoryPressureRelay.shared.unregister(self)
+        removeAll()
+    }
+
+    var budgetBytes: Int64 { config.budgetBytes }
+
+    // MARK: Speicherdruck
+
+    private(set) var pressureTrims = 0
+
+    /// `.warning`: LRU-Verdrängung bis auf die Hälfte des Budgets;
+    /// `.critical`: alles räumen. Ergebnisneutral (Wieder-Dekodierung liefert
+    /// dasselbe Raster), nur die Laufzeit ändert sich.
+    func trimForMemoryPressure(_ level: MemoryPressureRelay.Level) {
+        switch level {
+        case .warning: trim(toBytes: config.budgetBytes / 2)
+        case .critical: trim(toBytes: 0)
+        }
+        lock.lock(); pressureTrims += 1; lock.unlock()
+    }
+
+    /// Verdrängt least-recently-used, bis höchstens `limit` Bytes gecacht sind.
+    func trim(toBytes limit: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        guard cachedBytes > limit else { return }
+        let ordered = entries.sorted { $0.value.lastUse < $1.value.lastUse }
+        for (key, entry) in ordered {
+            guard cachedBytes > limit else { break }
+            entries[key] = nil
+            cachedBytes -= entry.bytes
+            evictions += 1
+        }
+    }
 
     // MARK: Zugriff
 

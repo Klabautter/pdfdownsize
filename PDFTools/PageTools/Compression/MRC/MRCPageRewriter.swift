@@ -858,15 +858,11 @@ enum MRCPageRewriter {
                             descriptor: MRCCandidateDescriptor,
                             bundle: Data) throws {
         if let solid = descriptor.flattenedForeground {
-            guard solid.pageIndex == pageIndex, solid.components == 1 || solid.components == 3,
-                  let expected = LayeredForegroundFlattener.encodeSolidPayload(
-                    components: solid.components, red: solid.red, green: solid.green, blue: solid.blue),
-                  expected == bundle else { throw PDFCoreError.checkFailed }
-            try document.replaceImageLossless(
+            try LayeredForegroundFlattener.apply(
+                solid, to: document,
                 objectID: PDFObjectID(objectNumber: descriptor.imageObjectNumber,
                                       generation: descriptor.imageObjectGeneration),
-                flateData: bundle, width: 1, height: 1, components: solid.components,
-                predictor: false, decodeApplied: solid.decodeApplied)
+                pageIndex: pageIndex, bundle: bundle)
             return
         }
         let layers = try Self.layers(from: descriptor, bundle: bundle)
@@ -933,6 +929,9 @@ enum MRCPageRewriter {
                                  resource: PDFImageResource,
                                  pixels: ImagePixelSource) -> Data? {
         if let solid = descriptor.flattenedForeground {
+            // M1 rasters need the page's 1-bit mask (CGPDF) to regenerate;
+            // their ~10 KB payloads always stay in the CandidateStore.
+            guard !solid.isDownsampledRaster else { return nil }
             return LayeredForegroundFlattener.encodeSolidPayload(
                 components: solid.components, red: solid.red, green: solid.green, blue: solid.blue)
         }
