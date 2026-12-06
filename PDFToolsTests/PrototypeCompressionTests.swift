@@ -40,20 +40,14 @@ struct PrototypeCompressionTests {
         let images = try core.inspectImages()
         #expect(images.count == 1)
         #expect(images[0].filters == ["DCTDecode"])
-        // Die Erwartung folgt der KONFIGURATION statt einer eingetragenen
-        // Zahl. Hier stand 1222 px – der Wert für die früheren 220 dpi.
-        // Als das Ziel auf 150 dpi ging, schlug der Test fehl, obwohl das
-        // Verhalten richtig war. V2-11/§9.4: die Auflösungsleiter ergänzt
-        // die 0,85×-Zielstufe; der kleinste gate-passende Rung gewinnt.
-        let sourceDPI = 3000.0 / (400.0 / 72.0)          // 540 dpi
-        let expectedWidth = 3000.0
-            * (ImageCompressionOptions.smart.targetDPI / sourceDPI)
-        let rungWidth = (expectedWidth * 0.85).rounded()
-        #expect(abs(Double(images[0].width) - expectedWidth) <= 20
-                    || abs(Double(images[0].width) - rungWidth) <= 20,
-                Comment(rawValue: "Zielbreite \(images[0].width) folgt nicht "
-                    + "der DPI-Regel (Ziel \(Int(expectedWidth)), "
-                    + "Rung \(Int(rungWidth)))"))
+        // H2 (already in 5bf49c6) adds 180/150 DPI below the target.
+        let sourceDPI = 3000.0 / (400.0 / 72.0)
+        let dpis = [150.0, 180.0, ImageCompressionOptions.smart.targetDPI]
+        let widths = dpis.map { Int((3000.0 * ($0 / sourceDPI)).rounded(.up)) }
+        let targetWidth = try #require(widths.last)
+        let higherWidth = Int((Double(targetWidth) * 1.25).rounded())
+        let validWidth = (widths + [higherWidth]).contains(images[0].width)
+        #expect(validWidth, "Unexpected H2 width: \(images[0].width)")
 
         let attrs = (PDFDocument(url: out)?.documentAttributes ?? [:])
             as? [PDFDocumentAttribute: Any]

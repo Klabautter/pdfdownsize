@@ -26,6 +26,27 @@ import PDFKit
 ///     unangetastet lässt, und wird dadurch schlechter (fällt unter 1).
 @Suite(.serialized) struct SmartAnchorE2ETests {
 
+    /// Package 6 mixed full q75 anchor bytes into proxy search and selected
+    /// 220 DPI instead of 275 DPI on this fine-detail grid. No filename gate
+    /// in production: pin the real candidate frontier here.
+    @Test(.hangGuard) func churchGridRetainsSharperSafetyRung() throws {
+        let root = CorpusRootResolver.resolve().root
+        let input = root.appendingPathComponent("RealWorld/arXiv/2006.11239.pdf")
+        try #require(FileManager.default.fileExists(atPath: input.path), "Missing church-grid corpus fixture")
+        let result = try CompressionPipeline.plan(inputURL: input, options: .smart)
+        let document = try PDFCoreDocument(path: input.path)
+        let resources = try document.imageResources()
+        let resource = try #require(resources.first { resource in
+            resource.placements.contains { $0.pageIndex == 21 && $0.resourceName == "/Im15" }
+        })
+        let action = try #require(result.plan.actions.first { $0.objectID == resource.objectID })
+        guard case .jpeg(_, let target, _, _, _, _, _) = action else {
+            Issue.record("Expected JPEG safety rung, got \(action)")
+            return
+        }
+        #expect(target == PixelSize(width: 1513, height: 1966))
+    }
+
     static let corpus = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("tmp/pdfs/core-235", isDirectory: true)
     /// Nutzerdatei (aus PDF_test, lokal unter tmp/pdfs/user): 15 Handyfotos

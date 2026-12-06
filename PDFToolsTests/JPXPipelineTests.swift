@@ -208,19 +208,14 @@ import PDFKit
             Issue.record("Erwartete JPEG-Aktion, war: \(outcome.plan.actions)")
             return
         }
-        let plannedFactor = ImageCompressionOptions.smart.targetDPI / (240.0 / 60.0 * 72.0)
-        let plannedW = Int((Double(240) * plannedFactor).rounded(.up))
-        let plannedH = Int((Double(180) * plannedFactor).rounded(.up))
-        // §9.4 – die Auflösungsleiter ergänzt die 0,85×-Zielstufe; der
-        // kleinste gate-passende Rung gewinnt. Beide Rung-Breiten sind
-        // gültige Ergebnisse der DPI-Regel.
-        let rungW = Int((Double(plannedW) * 0.85).rounded())
-        let rungH = Int((Double(plannedH) * 0.85).rounded())
-        let higherW = Int((Double(plannedW) * 1.25).rounded())
-        let higherH = Int((Double(plannedH) * 1.25).rounded())
-        #expect([plannedW, rungW, higherW].contains(target.width),
-                "Ziel \(target) statt \(plannedW)×\(plannedH) (Rung \(rungW)×\(rungH))")
-        #expect([plannedH, rungH, higherH].contains(target.height))
+        // H2 predates Package 6: Smart also searches 180/150 DPI. Match
+        // width AND height of a placement-derived rung, not independent sets.
+        let dpis = [150.0, 180.0, ImageCompressionOptions.smart.targetDPI]
+        let validRung = dpis.contains { dpi in
+            target == PixelSize(width: Int((240.0 * (dpi / 288.0)).rounded(.up)),
+                                height: Int((180.0 * (dpi / 288.0)).rounded(.up)))
+        }
+        #expect(validRung, "Unexpected H2 rung: \(target)")
         #expect(grayscale == false)
         #expect(expected < original,
                 "JPEG-Kandidat (\(expected)) sollte den JPX-Stream (\(original)) unterbieten")
@@ -428,17 +423,13 @@ import PDFKit
             Issue.record("Erwartete JPEG-Aktion, war: \(outcome.plan.actions)")
             return
         }
-        // 96×64 px auf 24 pt → 288 DPI; Ziel wie `plannedSize`.
-        let factor = ImageCompressionOptions.smart.targetDPI / (96.0 / 24.0 * 72.0)
-        let plannedW = Int((96.0 * factor).rounded(.up))
-        let plannedH = Int((64.0 * factor).rounded(.up))
-        // §9.4 – die Auflösungsleiter ergänzt die 0,85×-Zielstufe; der
-        // kleinste gate-passende Rung gewinnt.
-        let rungW = Int((Double(plannedW) * 0.85).rounded())
-        let rungH = Int((Double(plannedH) * 0.85).rounded())
-        #expect(target.width == plannedW || target.width == rungW,
-                Comment(rawValue: "Ziel \(target) statt \(plannedW)×\(plannedH), "
-                    + "Leiter \(rungW)×\(rungH)"))
+        // H2: 96x64 at 288 DPI admits target, 180 and 150 DPI.
+        let dpis: [Double] = [150, 180, ImageCompressionOptions.smart.targetDPI]
+        let validRung = dpis.contains { dpi in
+            target == PixelSize(width: Int((96.0 * (dpi / 288.0)).rounded(.up)),
+                                height: Int((64.0 * (dpi / 288.0)).rounded(.up)))
+        }
+        #expect(validRung, "Unexpected H2 rung: \(target)")
         #expect(grayscale, "Grauquelle muss einkanalig bleiben")
         #expect(expected < original)
 

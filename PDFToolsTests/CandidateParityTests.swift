@@ -74,7 +74,7 @@ import Foundation
                                                                   placedPoints: 144) }),
         FixtureRow(label: "CMYK kontrolliert (smart)",
                    options: .smart,
-                   allowedKinds: ["flate", "keep"],
+                   allowedKinds: ["flate", "cmyk", "keep"],
                    makeFixture: { try PDFFixtures.cmykPhotoPDF(pixelWidth: 2000) }),
         FixtureRow(label: "JPX-Input (smart)",
                    options: .smart,

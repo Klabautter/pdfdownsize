@@ -140,16 +140,32 @@ import CoreGraphics
         small.featureFlags.candidateEngine = true
         let planned = try CompressionPipeline.plan(inputURL: url,
                                                    options: small)
-        // Robust, ohne interne Strukturen: Die exakte Palette ist auf dem
-        // Verlauf unmöglich (> 256 Farben) – jede Indexed-Aktion ist damit
-        // per Konstruktion quantisiert.
+        print("Tiny palette frontier: " + planned.plan.candidateSets.flatMap(\.candidates)
+            .map { "\($0.id.rawValue)=\($0.metrics.encodedBytes)B" }.joined(separator: ", "))
+        print("Tiny palette selected: \(planned.plan.transformedActions)")
+        // Planning a palette does not promise it wins: codec searches can
+        // produce a smaller admissible candidate (also on 5bf49c6). Pin the
+        // quantized frontier, not an incidental optimizer winner.
+        let quantized = planned.plan.candidateSets.flatMap(\.candidates)
+            .filter { $0.id.rawValue.hasPrefix("indexed-q-") }
+        #expect(!quantized.isEmpty, "Small must generate quantized candidates")
+        for candidate in quantized {
+            #expect(!candidate.isLossless)
+            #expect(candidate.metrics.encodedBytes > 0)
+        }
+        for set in planned.plan.candidateSets {
+            let keepBytes = try #require(set.keepCandidate?.metrics.encodedBytes)
+            for candidate in set.candidates where candidate.id.rawValue.hasPrefix("indexed-q-") {
+                #expect(candidate.metrics.encodedBytes < keepBytes)
+            }
+        }
+        for action in planned.plan.transformedActions {
+            #expect(try #require(action.expectedEncodedBytes) < action.originalEncodedBytes)
+        }
         let indexed = planned.plan.actions.filter {
             if case .indexed = $0 { return true }
             return false
         }
-        #expect(!indexed.isEmpty, Comment(rawValue:
-                "Small muss den quantisierten Pfad erreichen (Sets: "
-                + "\(planned.plan.candidateSets.count))"))
         for action in indexed {
             guard case .indexed(_, _, _, _, _, _, _, let q, _) = action else {
                 continue

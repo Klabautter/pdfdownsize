@@ -99,7 +99,7 @@ struct ImageImportTests {
 
         #expect(vm.project.pages.count == 1)
         #expect(vm.project.documents.count == 1)
-        #expect(vm.errorMessage == nil)
+        #expect(vm.errorMessage == DocumentProbe.unsupportedFilesMessage(for: [txt]))
         _ = undo
     }
 

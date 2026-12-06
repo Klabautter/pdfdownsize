@@ -78,6 +78,8 @@ import Foundation
 
         let process = Process()
         process.executableURL = script
+        // Never depend on a global DerivedData Release installation.
+        process.arguments = [Bundle.main.bundleURL.path]
         process.standardOutput = handle
         process.standardError = FileHandle.nullDevice
         // stdin ins Leere: Sonst erbt der Kindprozess das Terminal des

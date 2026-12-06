@@ -217,9 +217,10 @@ enum BracketedJPEGSearch {
         }()
         let evaluateWithMode: @Sendable (Double, JPEGEncoder.MozjpegMode) -> JPEGSearchRung? = { quality, mode in
             let start = ContinuousClock.now
-            // On the Smart target raster, the q75 anchor is already full-encoded
-            // and decoded — reuse it in both fastSearch and full passes.
-            let cachedAnchor = reuseTargetAnchor
+            // Reuse only in the FULL pass. Mixing full-trellis anchor bytes
+            // with fastSearch proxy bytes changes the winning quality and
+            // can make a lower-resolution rung displace a sharper one.
+            let cachedAnchor = mode == .full && reuseTargetAnchor
                 && quality == QualityGatePolicy.smartAnchorQuality ? anchorCheck : nil
             guard let (data, decoded, comparison) = encodeAndCompare(
                 reference, quality: quality, backend: backend,
@@ -319,13 +320,6 @@ enum BracketedJPEGSearch {
             rung.passed && (!needsSafeScore || (rung.perceptualScore ?? 0) <= PerceptualScore.catastrophicLimit)
         }
         let failedSearched = searched.filter { !$0.passed }
-        // If the winning rung is the cached full-encoded Smart target anchor,
-        // it is already finalized and verified — avoid a duplicate pass.
-        if reuseTargetAnchor, anchorCheck != nil,
-           bestFast.quality == QualityGatePolicy.smartAnchorQuality,
-           isAcceptable(bestFast) {
-            return failedSearched + [bestFast]
-        }
         var finalized: [JPEGSearchRung] = []
         if let finalWinner = evaluateWithMode(bestFast.quality, .full) {
             finalized.append(finalWinner)
@@ -337,17 +331,9 @@ enum BracketedJPEGSearch {
             finalized.append(step1)
             if isAcceptable(step1) { return failedSearched + finalized }
         }
-        // On the Smart target raster, check the already-encoded q75 anchor
-        // before jumping above it to midQ/qHigh.
-        if reuseTargetAnchor, anchorCheck != nil,
-           probeQ < QualityGatePolicy.smartAnchorQuality - 0.001,
-           QualityGatePolicy.smartAnchorQuality < qHigh {
-            if let anchorRung = evaluateWithMode(QualityGatePolicy.smartAnchorQuality, .full) {
-                finalized.append(anchorRung)
-                if isAcceptable(anchorRung) { return failedSearched + finalized }
-            }
-            probeQ = QualityGatePolicy.smartAnchorQuality
-        }
+        // Preserve the established full-pass fallback grid. Inserting the
+        // cached q75 anchor here changes the rate/distortion frontier (p22
+        // LSUN-Church regression), even though it passes the anchor itself.
         let midQ = (probeQ + qHigh) / 2
         if midQ > probeQ + 0.005, midQ < qHigh - 0.005,
            let step2 = evaluateWithMode(midQ, .full) {
@@ -2565,10 +2551,12 @@ enum CandidateGenerator {
         case .custom:
             rungs = [target ?? native]
         }
-        // Never-Upscale + Dedup in Reihenfolge.
+        // Never-Upscale + explicit hard cap + Dedup in Reihenfolge.
+        // Preset soft caps must not remove quality-preserving native rungs.
         var seen = Set<PixelSize>()
         return rungs.filter {
             $0.width <= native.width && $0.height <= native.height
+                && (!options.hardPixelCap || max($0.width, $0.height) <= options.maxPixelEdge)
                 && seen.insert($0).inserted
         }
     }
@@ -2593,6 +2581,7 @@ enum CandidateGenerator {
         var seen = Set<PixelSize>()
         return (smartTarget, rungs.filter {
             $0.width <= native.width && $0.height <= native.height
+                && (!options.hardPixelCap || max($0.width, $0.height) <= options.maxPixelEdge)
                 && $0 != smartTarget && seen.insert($0).inserted
         })
     }

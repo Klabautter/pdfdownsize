@@ -223,6 +223,27 @@ import PDFKit
         #expect(!merge.isSheetPresented)
     }
 
+    @Test func explicitPixelCapConstrainsEverySafetyRung() {
+        let photo = PDFImageResource(
+            objectID: PDFObjectID(objectNumber: 10, generation: 0),
+            width: 2400, height: 1800, bitsPerComponent: 8,
+            colorSpace: .deviceRGB, filters: [.dct], unknownFilters: [],
+            hasSoftMask: false, hasExplicitMask: false, isImageMask: false,
+            decodeArray: [], encodedByteCount: 1_200_000,
+            placements: [PDFImagePlacement(pageIndex: 0, resourceName: "/Im0",
+                                           placedWidthPoints: 576, placedHeightPoints: 432)])
+        for var options in [ImageCompressionOptions.smart, .quality, .small] {
+            options.maxPixelEdge = 800
+            options.hardPixelCap = true
+            let target = CompressionPlanner.plannedSize(for: photo, options: options)
+            let normal = CandidateGenerator.resolutionLadder(resource: photo,
+                                                             target: target, options: options)
+            let safety = CandidateGenerator.smallSafetyLadder(resource: photo, options: options)
+            #expect(!normal.isEmpty)
+            #expect((normal + safety.rungs).allSatisfy { max($0.width, $0.height) <= 800 })
+        }
+    }
+
     /// Masterplan H1/H2: Smart-Auflösungsleiter testet bis 150 DPI herunter,
     /// verschwenderische JPEGs greifen ab 2,0 bpp und MRC-Bedarfsschwelle
     /// deckt typische 60-KB-Scans ab.
