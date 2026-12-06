@@ -255,4 +255,66 @@ import PDFKit
                                       inkDelta: 0.002, peakDeltaE76: 2.5)
         #expect(cleanMRC.meetsScanLimits(relativeTo: cleanRef))
     }
+
+    @Test func workerConcurrencyIsBoundedByPhysicalRAM() {
+        let gb: UInt64 = 1024 * 1024 * 1024
+        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 8 * gb, activeProcessors: 10) == 2)
+        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 16 * gb, activeProcessors: 10) == 3)
+        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 24 * gb, activeProcessors: 10) == 4)
+        #expect(LayeredForegroundFlattener.workerConcurrency(physicalMemoryBytes: 24 * gb, activeProcessors: 2) == 1)
+        #expect(LayeredForegroundFlattener.fallbackWorkerConcurrency(physicalMemoryBytes: 8 * gb, activeProcessors: 10) == 1)
+        #expect(LayeredForegroundFlattener.fallbackWorkerConcurrency(physicalMemoryBytes: 16 * gb, activeProcessors: 10) == 2)
+        #expect(LayeredForegroundFlattener.fallbackWorkerConcurrency(physicalMemoryBytes: 24 * gb, activeProcessors: 10) == 3)
+    }
+
+    @Test func samplingGridSizePreservesPortraitAspectAndEightAlignment() {
+        let darwin = LayeredForegroundFlattener.samplingGridSize(width: 1567, height: 2705, maxEdge: 320)
+        #expect(darwin.width == 184 && darwin.height == 320)
+        #expect(darwin.width % 8 == 0 && darwin.height % 8 == 0)
+        let landscape = LayeredForegroundFlattener.samplingGridSize(width: 3200, height: 1600, maxEdge: 320)
+        #expect(landscape.width == 320 && landscape.height == 160)
+    }
+
+    @Test func borderlineLayerQADetectsSparseLowDiffPagesOnly() {
+        let sparse = MRCPageQuality(globalSSIM: 0.9937, p05TileSSIM: 0.9559,
+                                    changedAreaRatio: 0.005, meanAbsDiff: 0.60,
+                                    inkDelta: 0.0002, peakDeltaE76: 0.0)
+        #expect(!LayeredForegroundFlattener.passesPageQA(sparse))
+        #expect(LayeredForegroundFlattener.isBorderlineLayerQA(sparse))
+
+        let highDiff = MRCPageQuality(globalSSIM: 0.9913, p05TileSSIM: 0.9693,
+                                      changedAreaRatio: 0.02, meanAbsDiff: 1.50,
+                                      inkDelta: 0.001, peakDeltaE76: 0.0)
+        #expect(!LayeredForegroundFlattener.isBorderlineLayerQA(highDiff))
+
+        let badStruct = MRCPageQuality(globalSSIM: 0.975, p05TileSSIM: 0.79,
+                                       changedAreaRatio: 0.05, meanAbsDiff: 0.90,
+                                       inkDelta: 0.001, peakDeltaE76: 1.9)
+        #expect(!LayeredForegroundFlattener.isBorderlineLayerQA(badStruct))
+    }
+
+    @Test func layerAlignmentDetectionMatchesExactAndRejectsShiftedCTMs() {
+        let fg = PDFImagePlacement(pageIndex: 0, resourceName: "FG",
+                                   placedWidthPoints: 300, placedHeightPoints: 400,
+                                   transform: [300, 0, 0, 400, 0, 0])
+        let bgMatch = PDFImagePlacement(pageIndex: 0, resourceName: "BG",
+                                        placedWidthPoints: 300, placedHeightPoints: 400,
+                                        transform: [301, 0, 0, 399, 0.5, 0.5])
+        let bgShifted = PDFImagePlacement(pageIndex: 0, resourceName: "BG",
+                                          placedWidthPoints: 300, placedHeightPoints: 400,
+                                          transform: [300, 0, 0, 400, 50, 0])
+        let bgRotatedMatch = PDFImagePlacement(pageIndex: 0, resourceName: "BG",
+                                               placedWidthPoints: 300, placedHeightPoints: 400,
+                                               transform: [0, 400, -300, 0, 300, 0])
+        let fgRotatedMatch = PDFImagePlacement(pageIndex: 0, resourceName: "FG",
+                                               placedWidthPoints: 300, placedHeightPoints: 400,
+                                               transform: [0, 400, -300, 0, 300, 0])
+        let bgNil = PDFImagePlacement(pageIndex: 0, resourceName: "BG",
+                                      placedWidthPoints: 300, placedHeightPoints: 400,
+                                      transform: nil)
+        #expect(LayeredForegroundFlattener.areLayersAligned(fg: fg, bg: bgMatch))
+        #expect(!LayeredForegroundFlattener.areLayersAligned(fg: fg, bg: bgShifted))
+        #expect(LayeredForegroundFlattener.areLayersAligned(fg: fgRotatedMatch, bg: bgRotatedMatch))
+        #expect(!LayeredForegroundFlattener.areLayersAligned(fg: fg, bg: bgNil))
+    }
 }

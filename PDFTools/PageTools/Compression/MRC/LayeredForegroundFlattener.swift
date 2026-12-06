@@ -14,9 +14,17 @@ import PDFKit
 // image leaves the 1-bit mask and background image byte-identical while saving
 // 20–50 % of document size with visually indistinguishable rendering
 // (SSIM ≥ 0.99). Pages with coloured diagrams or multi-tone foregrounds fail
-// the per-page ink spread check and/or full-page rendered QA and remain KEEP.
+// the per-page ink spread check and/or QA and remain KEEP.
+//
+// Because the 1-bit mask, background image, placements, and OCR text layer are
+// byte-identical, clean 2-layer pages with aligned FG/BG CTMs are QA-verified
+// directly in layer space (`(1-α)·BG + α·FG` vs `(1-α)·BG + α·solid`), reusing
+// the already-decoded mask and reduced foreground without opening PDFKit or
+// accumulating PDFKit page caches. Pages with secondary images, `/Decode`
+// arrays, unaligned CTMs, or undecodable backgrounds fall back fail-closed to
+// full-page PDFKit QA with periodic `PDFDocument` resets to bound peak RSS.
 
-/// A full-page-QA-verified foreground-flattening candidate for one resource.
+/// A QA-verified foreground-flattening candidate for one resource.
 struct FlattenForegroundDescriptor: Hashable, Codable, Sendable {
     let pageIndex: Int
     let components: Int
@@ -36,8 +44,10 @@ enum LayeredForegroundFlattener {
     /// Avoids touching already-tiny / already-flattened (1×1) streams.
     static let minimumForegroundBytes = 128
 
-    /// Maximum edge of the compact sampling grid for mask + foreground decoding.
-    static let samplingMaxEdge = 512
+    /// Maximum edge of the 8-aligned sampling & layer-space QA grid.
+    /// 432 px preserves thin-stroke ink fidelity while letting OpenJPEG decode
+    /// high-res book foregrounds at `reduce=3` and backgrounds at `reduce=1`.
+    static let samplingMaxEdge = 432
 
     /// Tight CIE L*a*b* ink-colour spread bounds under the 1-bit mask.
     /// Both chromatic spread (`ΔC_ab`, hue/saturation) and total `ΔE76`
@@ -49,10 +59,10 @@ enum LayeredForegroundFlattener {
     static let maximumInkDeltaEP95 = 32.0
     static let maximumInkDeltaEP99 = 45.0
 
-    /// Strict full-page rendered QA gates before export (150 dpi, PDFKit render
-    /// vs. original source page). The 1-bit mask and background are byte-identical
-    /// and untouched, so strokes cannot disappear; we gate on structure, worst tiles,
-    /// peak chroma fidelity, and mean luma shift rather than the arbitrary luma<128 cliff.
+    /// Strict page QA gates before export (layer-space composite or PDFKit fallback).
+    /// The 1-bit mask and background are byte-identical and untouched, so strokes
+    /// cannot disappear; we gate on structure, worst tiles, peak chroma fidelity,
+    /// and mean luma shift rather than the arbitrary luma<128 cliff.
     static let minimumPageGlobalSSIM = 0.99
     static let minimumPageP05TileSSIM = 0.97
     static let maximumPageMeanAbsDiff = 3.5
@@ -61,9 +71,50 @@ enum LayeredForegroundFlattener {
     /// Minimum coverage ratio for both foreground and companion background images.
     static let minimumLayerCoverage = 0.90
 
-    /// Parallel workers for sampling and full-page QA rendering.
-    static var workerConcurrency: Int {
-        max(1, min(4, ProcessInfo.processInfo.activeProcessorCount - 2))
+    /// Pages processed per worker before reopening `CGPDFDocument` / `PDFDocument`
+    /// so CoreGraphics and PDFKit evict internal page/stream caches promptly.
+    static let documentResetInterval = 16
+
+    /// Parallel workers for lightweight Phase 2 sampling + layer-space QA,
+    /// bounded by both CPU cores and physical RAM (8 GB safe).
+    static func workerConcurrency(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        activeProcessors: Int = ProcessInfo.processInfo.activeProcessorCount
+    ) -> Int {
+        let cores = max(1, activeProcessors - 2)
+        let ramGB = physicalMemoryBytes / (1024 * 1024 * 1024)
+        let ramCap: Int
+        if ramGB <= 8 {
+            ramCap = 2
+        } else if ramGB <= 16 {
+            ramCap = 3
+        } else {
+            ramCap = 4
+        }
+        return max(1, min(cores, ramCap))
+    }
+
+    /// Stricter worker cap for the PDFKit fallback path (Phase 3), where each
+    /// worker holds two `PDFDocument` instances across `documentResetInterval` pages.
+    static func fallbackWorkerConcurrency(
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        activeProcessors: Int = ProcessInfo.processInfo.activeProcessorCount
+    ) -> Int {
+        let ramGB = physicalMemoryBytes / (1024 * 1024 * 1024)
+        let ramCap = ramGB <= 8 ? 1 : (ramGB <= 16 ? 2 : 3)
+        return max(1, min(workerConcurrency(physicalMemoryBytes: physicalMemoryBytes,
+                                            activeProcessors: activeProcessors), ramCap))
+    }
+
+    /// Aspect-preserving 8-aligned grid size bounded by `maxEdge` on the longer side.
+    static func samplingGridSize(width: Int, height: Int, maxEdge: Int = samplingMaxEdge) -> PixelSize {
+        let maxDim = max(width, height, 1)
+        let scale = min(1.0, Double(maxEdge) / Double(maxDim))
+        let rawW = max(8, Int((Double(width) * scale).rounded()))
+        let rawH = max(8, Int((Double(height) * scale).rounded()))
+        let w = max(8, rawW - (rawW % 8))
+        let h = max(8, rawH - (rawH % 8))
+        return PixelSize(width: w, height: h)
     }
 
     // MARK: Metadata & Sampling Types
@@ -71,6 +122,7 @@ enum LayeredForegroundFlattener {
     struct EligiblePage: Sendable {
         let pageIndex: Int
         let foreground: PDFImageResource
+        let background: PDFImageResource
         let resourceName: String
         let maskWidth: Int
         let maskHeight: Int
@@ -78,6 +130,9 @@ enum LayeredForegroundFlattener {
         /// Bit value (0 or 1) in the decoded 1-bit mask stream that represents
         /// opaque ink (after accounting for `/ImageMask` and `/Decode`).
         let inkBit: UInt8
+        /// True when the page has only aligned FG + BG layers with no secondary
+        /// images or `/Decode` arrays, allowing direct layer-space composite QA.
+        let canUseLayerSpaceQA: Bool
     }
 
     struct InkSample: Sendable {
@@ -103,6 +158,17 @@ enum LayeredForegroundFlattener {
         }
     }
 
+    /// Reused decoded buffers from Phase 2 sampling so Layer-Space QA avoids
+    /// re-decoding the foreground or downsampling the 1-bit mask a second time.
+    private struct SampleGrid {
+        let width: Int
+        let height: Int
+        let fgRGBA: [UInt8]
+        let inkCellCount: [UInt32]
+        let xCellCount: [UInt32]
+        let yCellCount: [UInt32]
+    }
+
     // MARK: Phase 1 — Discovery
 
     /// Identifies layered-scan pages: full-page colour foreground image carrying
@@ -121,7 +187,9 @@ enum LayeredForegroundFlattener {
         struct CandidateEntry {
             let pageIndex: Int
             let foreground: PDFImageResource
+            let background: PDFImageResource
             let resourceName: String
+            let canUseLayerSpaceQA: Bool
         }
         var candidates: [CandidateEntry] = []
         for analysis in pageAnalyses {
@@ -132,7 +200,7 @@ enum LayeredForegroundFlattener {
                   entries.count >= 2 else { continue }
 
             var fgCandidate: (resource: PDFImageResource, placement: PDFImagePlacement, coverage: Double)?
-            var bgCandidate: (resource: PDFImageResource, coverage: Double)?
+            var bgCandidate: (resource: PDFImageResource, placement: PDFImagePlacement, coverage: Double)?
             var otherCoverage = 0.0
             var geometryValid = true
 
@@ -150,7 +218,7 @@ enum LayeredForegroundFlattener {
                     fgCandidate = (res, placed, cov)
                 } else if !res.hasSoftMask && !res.hasExplicitMask && !res.isImageMask
                             && cov >= minimumLayerCoverage && bgCandidate == nil {
-                    bgCandidate = (res, cov)
+                    bgCandidate = (res, placed, cov)
                 } else {
                     otherCoverage += cov
                 }
@@ -176,43 +244,79 @@ enum LayeredForegroundFlattener {
             if trimmed.hasPrefix("/") { trimmed.removeFirst() }
             guard !trimmed.isEmpty else { continue }
 
+            let layerSpaceEligible = otherCoverage == 0
+                && !res.hasDecodeArray
+                && !bg.resource.hasDecodeArray
+                && bg.resource.pixelColorSpace.isDirectlyRenderable
+                && areLayersAligned(fg: fg.placement, bg: bg.placement)
+
             candidates.append(CandidateEntry(
                 pageIndex: analysis.pageIndex,
                 foreground: res,
-                resourceName: trimmed))
+                background: bg.resource,
+                resourceName: trimmed,
+                canUseLayerSpaceQA: layerSpaceEligible))
         }
 
-        guard !candidates.isEmpty,
-              let cgDoc = CGPDFDocument(inputURL as CFURL) else { return [] }
+        guard !candidates.isEmpty else { return [] }
 
         var eligible: [EligiblePage] = []
         eligible.reserveCapacity(candidates.count)
-        for item in candidates {
-            guard let cgPage = cgDoc.page(at: item.pageIndex + 1),
-                  let meta = inspectOneBitMask(page: cgPage, resourceName: item.resourceName) else {
-                continue
+        // Inspect dictionaries in bounded batches so CGPDFDocument does not retain
+        // hundreds of page dictionaries across large books.
+        var offset = 0
+        while offset < candidates.count {
+            let batchEnd = min(candidates.count, offset + 64)
+            autoreleasepool {
+                guard let cgDoc = CGPDFDocument(inputURL as CFURL) else { return }
+                for i in offset..<batchEnd {
+                    let item = candidates[i]
+                    guard let cgPage = cgDoc.page(at: item.pageIndex + 1),
+                          let meta = inspectOneBitMask(page: cgPage, resourceName: item.resourceName) else {
+                        continue
+                    }
+                    eligible.append(EligiblePage(
+                        pageIndex: item.pageIndex,
+                        foreground: item.foreground,
+                        background: item.background,
+                        resourceName: item.resourceName,
+                        maskWidth: meta.width,
+                        maskHeight: meta.height,
+                        isExplicitMask: meta.isExplicitMask,
+                        inkBit: meta.inkBit,
+                        canUseLayerSpaceQA: item.canUseLayerSpaceQA))
+                }
             }
-            eligible.append(EligiblePage(
-                pageIndex: item.pageIndex,
-                foreground: item.foreground,
-                resourceName: item.resourceName,
-                maskWidth: meta.width,
-                maskHeight: meta.height,
-                isExplicitMask: meta.isExplicitMask,
-                inkBit: meta.inkBit))
+            offset = batchEnd
         }
         return eligible
     }
 
-    private struct Draft: Sendable {
-            let page: EligiblePage
-            let sample: InkSample
-            let descriptor: FlattenForegroundDescriptor
-            let payload: Data
-            let sampleMs: Double
-        }
+    /// Verifies that FG and BG share the same affine placement (rotation, flip,
+    /// scale, and origin within 5% of page scale) so direct pixel compositing
+    /// matches the PDF page rendering.
+    static func areLayersAligned(fg: PDFImagePlacement, bg: PDFImagePlacement) -> Bool {
+        guard let ft = fg.transform, let bt = bg.transform,
+              ft.count == 6, bt.count == 6 else { return false }
+        let refScale = max(hypot(ft[0], ft[1]), hypot(ft[2], ft[3]),
+                           hypot(bt[0], bt[1]), hypot(bt[2], bt[3]), 1.0)
+        return abs(ft[0] - bt[0]) <= 0.05 * refScale
+            && abs(ft[1] - bt[1]) <= 0.05 * refScale
+            && abs(ft[2] - bt[2]) <= 0.05 * refScale
+            && abs(ft[3] - bt[3]) <= 0.05 * refScale
+            && abs(ft[4] - bt[4]) <= 0.05 * refScale
+            && abs(ft[5] - bt[5]) <= 0.05 * refScale
+    }
 
-    // MARK: Phase 2 + 3 — Provision (Sampling + Batched Full-Page QA)
+    private struct Draft: Sendable {
+        let page: EligiblePage
+        let sample: InkSample
+        let descriptor: FlattenForegroundDescriptor
+        let payload: Data
+        let sampleMs: Double
+    }
+
+    // MARK: Phase 2 + 3 — Provision (Sampling + Layer-Space QA + PDFKit Fallback)
 
     static func provision(inputURL: URL,
                           resources: [PDFImageResource],
@@ -237,119 +341,174 @@ enum LayeredForegroundFlattener {
         guard !pages.isEmpty else { return [] }
         if let isCancelled, isCancelled() { throw CancellationError() }
 
-        // Phase 2 (parallel): each worker opens its own CGPDFDocument once and
-        // samples its slice of pages' masks + reduced foreground images.
-
-
-        let sampleWorkers = min(workerConcurrency, pages.count)
-        let draftChunks: [[Draft]] = ParallelWork.map(
-            count: sampleWorkers, limit: sampleWorkers
+        // Phase 2 (parallel): each worker processes its pages in bounded batches,
+        // resetting CGPDFDocument every `documentResetInterval` pages to evict
+        // decoded JBIG2/page caches. Clean 2-layer pages run layer-space composite
+        // QA inline reusing the decoded mask + FG; exotic or sparse borderline
+        // pages queue for full-page PDFKit QA.
+        let workers = min(workerConcurrency(), pages.count)
+        let workerResults: [([MRCProvision], [Draft])] = ParallelWork.map(
+            count: workers, limit: workers
         ) { workerIndex in
-            guard let cgDoc = CGPDFDocument(inputURL as CFURL) else { return [] }
-            var chunk: [Draft] = []
-            var idx = workerIndex
-            while idx < pages.count {
-                if let isCancelled, isCancelled() { break }
-                let page = pages[idx]
-                idx += sampleWorkers
-                let start = ContinuousClock.now
-                let draft: Draft? = autoreleasepool {
-                    guard let cgPage = cgDoc.page(at: page.pageIndex + 1),
-                          let maskBits = copyDecodedOneBitMaskBytes(
-                              page: cgPage,
-                              resourceName: page.resourceName,
-                              isExplicitMask: page.isExplicitMask,
-                              expectedWidth: page.maskWidth,
-                              expectedHeight: page.maskHeight),
-                          let sample = sampleInkColor(
-                              foreground: page.foreground,
-                              maskBits: maskBits,
-                              maskWidth: page.maskWidth,
-                              maskHeight: page.maskHeight,
-                              inkBit: page.inkBit,
-                              pixels: pixels),
-                          sample.isMonochrome,
-                          let payload = encodeSolidPayload(components: sample.components,
-                                                           red: sample.red,
-                                                           green: sample.green,
-                                                           blue: sample.blue),
-                          payload.count < page.foreground.encodedByteCount else { return nil }
-                    let descriptor = FlattenForegroundDescriptor(
-                        pageIndex: page.pageIndex,
-                        components: sample.components,
-                        red: sample.red,
-                        green: sample.green,
-                        blue: sample.blue,
-                        inkSpreadDeltaEP99: sample.deltaEP99,
-                        inkFraction: sample.inkFraction,
-                        decodeApplied: page.foreground.hasDecodeArray)
-                    return Draft(page: page, sample: sample, descriptor: descriptor,
-                                 payload: payload, sampleMs: stageMs(since: start))
-                }
-                if let draft { chunk.append(draft) }
+            var verified: [MRCProvision] = []
+            var fallbackDrafts: [Draft] = []
+
+            var myIndices: [Int] = []
+            var cursor = workerIndex
+            while cursor < pages.count {
+                myIndices.append(cursor)
+                cursor += workers
             }
-            return chunk
-        }
-        if let isCancelled, isCancelled() { throw CancellationError() }
 
-        let drafts = draftChunks.flatMap { $0 }.sorted { $0.page.pageIndex < $1.page.pageIndex }
-        guard !drafts.isEmpty else { return [] }
-
-        // Phase 3 (batched 1-scratch-write + parallel full-page QA before export).
-        let scratchURL = SessionScratch.makeURL(prefix: "fg-flatten-qa-")
-        defer { try? FileManager.default.removeItem(at: scratchURL) }
-        do {
-            let scratch = try PDFCoreDocument(path: inputURL.path)
-            for draft in drafts {
-                if let isCancelled, isCancelled() { throw CancellationError() }
-                try scratch.replaceImageLossless(
-                    objectID: draft.page.foreground.objectID,
-                    flateData: draft.payload,
-                    width: 1, height: 1,
-                    components: draft.descriptor.components,
-                    predictor: false,
-                    decodeApplied: draft.page.foreground.hasDecodeArray)
-            }
-            try scratch.save(to: scratchURL)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return []
-        }
-        if let isCancelled, isCancelled() { throw CancellationError() }
-
-        let qaWorkers = min(workerConcurrency, drafts.count)
-        let qaStart = ContinuousClock.now
-        let verifiedChunks: [[MRCProvision]] = ParallelWork.map(
-            count: qaWorkers, limit: qaWorkers
-        ) { workerIndex in
-            guard let sourceDoc = PDFDocument(url: inputURL),
-                  let outputDoc = PDFDocument(url: scratchURL) else { return [] }
-            var passed: [MRCProvision] = []
-            var idx = workerIndex
-            while idx < drafts.count {
+            var batchStart = 0
+            while batchStart < myIndices.count {
                 if let isCancelled, isCancelled() { break }
-                let draft = drafts[idx]
-                idx += qaWorkers
-                let quality: MRCPageQuality? = autoreleasepool {
-                    guard let srcPage = sourceDoc.page(at: draft.page.pageIndex),
-                          let outPage = outputDoc.page(at: draft.page.pageIndex) else {
-                        return nil
+                let batchEnd = min(myIndices.count, batchStart + documentResetInterval)
+                autoreleasepool {
+                    guard let cgDoc = CGPDFDocument(inputURL as CFURL) else { return }
+                    for pos in batchStart..<batchEnd {
+                        if let isCancelled, isCancelled() { break }
+                        let page = pages[myIndices[pos]]
+                        let start = ContinuousClock.now
+                        autoreleasepool {
+                            guard let cgPage = cgDoc.page(at: page.pageIndex + 1),
+                                  let maskBits = copyDecodedOneBitMaskBytes(
+                                      page: cgPage,
+                                      resourceName: page.resourceName,
+                                      isExplicitMask: page.isExplicitMask,
+                                      expectedWidth: page.maskWidth,
+                                      expectedHeight: page.maskHeight),
+                                  let (sample, grid) = sampleInkColorWithGrid(
+                                      foreground: page.foreground,
+                                      maskBits: maskBits,
+                                      maskWidth: page.maskWidth,
+                                      maskHeight: page.maskHeight,
+                                      inkBit: page.inkBit,
+                                      pixels: pixels),
+                                  sample.isMonochrome,
+                                  let payload = encodeSolidPayload(components: sample.components,
+                                                                   red: sample.red,
+                                                                   green: sample.green,
+                                                                   blue: sample.blue),
+                                  payload.count < page.foreground.encodedByteCount else { return }
+
+                            let descriptor = FlattenForegroundDescriptor(
+                                pageIndex: page.pageIndex,
+                                components: sample.components,
+                                red: sample.red,
+                                green: sample.green,
+                                blue: sample.blue,
+                                inkSpreadDeltaEP99: sample.deltaEP99,
+                                inkFraction: sample.inkFraction,
+                                decodeApplied: page.foreground.hasDecodeArray)
+                            let draft = Draft(page: page, sample: sample, descriptor: descriptor,
+                                              payload: payload, sampleMs: stageMs(since: start))
+
+                            if page.canUseLayerSpaceQA,
+                               let quality = measureLayerSpaceQA(
+                                   background: page.background,
+                                   grid: grid,
+                                   solidRed: sample.red,
+                                   solidGreen: sample.green,
+                                   solidBlue: sample.blue,
+                                   pixels: pixels) {
+                                if passesPageQA(quality) {
+                                    verified.append(makeProvision(
+                                        draft: draft, quality: quality,
+                                        runtimeMs: stageMs(since: start)))
+                                    return
+                                }
+                                if !isBorderlineLayerQA(quality) {
+                                    return
+                                }
+                            }
+                            fallbackDrafts.append(draft)
+                        }
                     }
-                    return MRCPageQA.measure(sourcePage: srcPage, outputPage: outPage,
-                                             measurementEdge: 1024)
                 }
-                guard let quality, passesPageQA(quality) else { continue }
-                let runtimeMs = draft.sampleMs + stageMs(since: qaStart) / Double(max(drafts.count, 1))
-                passed.append(makeProvision(draft: draft, quality: quality, runtimeMs: runtimeMs))
+                batchStart = batchEnd
             }
-            return passed
+            return (verified, fallbackDrafts)
         }
         if let isCancelled, isCancelled() { throw CancellationError() }
 
-        return verifiedChunks
-            .flatMap { $0 }
-            .sorted { $0.pageIndex < $1.pageIndex }
+        var verified = workerResults.flatMap { $0.0 }
+        let fallbackDrafts = workerResults.flatMap { $0.1 }.sorted { $0.page.pageIndex < $1.page.pageIndex }
+
+        // Phase 3 (PDFKit fallback ONLY for pages ineligible for layer-space QA
+        // or sparse borderline p05 cases). Uses periodic PDFDocument resets every
+        // `documentResetInterval` pages so peak RSS stays bounded.
+        if !fallbackDrafts.isEmpty {
+            let scratchURL = SessionScratch.makeURL(prefix: "fg-flatten-qa-")
+            defer { try? FileManager.default.removeItem(at: scratchURL) }
+            do {
+                try autoreleasepool {
+                    let scratch = try PDFCoreDocument(path: inputURL.path)
+                    for draft in fallbackDrafts {
+                        if let isCancelled, isCancelled() { throw CancellationError() }
+                        try scratch.replaceImageLossless(
+                            objectID: draft.page.foreground.objectID,
+                            flateData: draft.payload,
+                            width: 1, height: 1,
+                            components: draft.descriptor.components,
+                            predictor: false,
+                            decodeApplied: draft.page.foreground.hasDecodeArray)
+                    }
+                    try scratch.save(to: scratchURL)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return verified.sorted { $0.pageIndex < $1.pageIndex }
+            }
+            if let isCancelled, isCancelled() { throw CancellationError() }
+
+            let qaWorkers = min(fallbackWorkerConcurrency(), fallbackDrafts.count)
+            let qaStart = ContinuousClock.now
+            let fallbackVerified: [[MRCProvision]] = ParallelWork.map(
+                count: qaWorkers, limit: qaWorkers
+            ) { workerIndex in
+                var passed: [MRCProvision] = []
+                var myIndices: [Int] = []
+                var cursor = workerIndex
+                while cursor < fallbackDrafts.count {
+                    myIndices.append(cursor)
+                    cursor += qaWorkers
+                }
+                var batchStart = 0
+                while batchStart < myIndices.count {
+                    if let isCancelled, isCancelled() { break }
+                    let batchEnd = min(myIndices.count, batchStart + documentResetInterval)
+                    autoreleasepool {
+                        guard let sourceDoc = PDFDocument(url: inputURL),
+                              let outputDoc = PDFDocument(url: scratchURL) else { return }
+                        for pos in batchStart..<batchEnd {
+                            if let isCancelled, isCancelled() { break }
+                            let draft = fallbackDrafts[myIndices[pos]]
+                            let quality: MRCPageQuality? = autoreleasepool {
+                                guard let srcPage = sourceDoc.page(at: draft.page.pageIndex),
+                                      let outPage = outputDoc.page(at: draft.page.pageIndex) else {
+                                    return nil
+                                }
+                                return MRCPageQA.measure(sourcePage: srcPage, outputPage: outPage,
+                                                         measurementEdge: 1024)
+                            }
+                            guard let quality, passesPageQA(quality) else { continue }
+                            let runtimeMs = draft.sampleMs
+                                + stageMs(since: qaStart) / Double(max(fallbackDrafts.count, 1))
+                            passed.append(makeProvision(draft: draft, quality: quality, runtimeMs: runtimeMs))
+                        }
+                    }
+                    batchStart = batchEnd
+                }
+                return passed
+            }
+            if let isCancelled, isCancelled() { throw CancellationError() }
+            verified.append(contentsOf: fallbackVerified.flatMap { $0 })
+        }
+
+        verified.sort { $0.pageIndex < $1.pageIndex }
+        return verified
     }
 
     static func passesPageQA(_ quality: MRCPageQuality) -> Bool {
@@ -357,6 +516,210 @@ enum LayeredForegroundFlattener {
             && quality.p05TileSSIM >= minimumPageP05TileSSIM
             && quality.meanAbsDiff <= maximumPageMeanAbsDiff
             && (quality.peakDeltaE76 ?? 0) <= maximumPagePeakDeltaE76
+    }
+
+    /// Sparse, very-low-diff pages where the 432 px layer-space tile grid hits
+    /// a slightly lower p05 tile score than full-res 1024 px PDFKit QA; verify
+    /// those rare cases via PDFKit fallback instead of silently rejecting them.
+    static func isBorderlineLayerQA(_ quality: MRCPageQuality) -> Bool {
+        quality.globalSSIM >= minimumPageGlobalSSIM
+            && quality.p05TileSSIM >= 0.95
+            && quality.p05TileSSIM < minimumPageP05TileSSIM
+            && quality.meanAbsDiff <= 1.0
+            && (quality.peakDeltaE76 ?? 0) <= maximumPagePeakDeltaE76
+    }
+
+    /// Direct layer-space composite QA when mask, background, placement, and OCR
+    /// are byte-identical: compares `(1-α)·BG + α·FG` against `(1-α)·BG + α·solid`
+    /// on the reused 8-aligned `(grid.width × grid.height)` grid.
+    private static func measureLayerSpaceQA(
+        background: PDFImageResource,
+        grid: SampleGrid,
+        solidRed: UInt8,
+        solidGreen: UInt8,
+        solidBlue: UInt8,
+        pixels: ImagePixelSource
+    ) -> MRCPageQuality? {
+        let w = grid.width, h = grid.height
+        guard w >= 8, h >= 8, w % 8 == 0, h % 8 == 0 else { return nil }
+        let target = PixelSize(width: w, height: h)
+        guard CompressionPlanner.canDecode(background, target: target, pixels: pixels),
+              let decodedBG = pixels.decodedImage(for: background, target: target),
+              let bgRGBA = renderRGBA(decodedBG, size: target) else {
+            return nil
+        }
+
+        let pixelCount = w * h
+        let byteCount = pixelCount * 4
+        guard bgRGBA.count >= byteCount, grid.fgRGBA.count >= byteCount else { return nil }
+
+        var origRGBA = [UInt8](repeating: 255, count: byteCount)
+        var flatRGBA = [UInt8](repeating: 255, count: byteCount)
+        var origLuma = [Float](repeating: 0, count: pixelCount)
+        var flatLuma = [Float](repeating: 0, count: pixelCount)
+
+        let sR = Float(solidRed)
+        let sG = Float(solidGreen)
+        let sB = Float(solidBlue)
+
+        var changed = 0
+        var totalAbsDiff: Double = 0
+        var inkSource = 0
+        var inkOutput = 0
+
+        bgRGBA.withUnsafeBufferPointer { bgBuf in
+            grid.fgRGBA.withUnsafeBufferPointer { fgBuf in
+                grid.inkCellCount.withUnsafeBufferPointer { inkBuf in
+                    grid.xCellCount.withUnsafeBufferPointer { xCntBuf in
+                        grid.yCellCount.withUnsafeBufferPointer { yCntBuf in
+                            origRGBA.withUnsafeMutableBufferPointer { oRGBABuf in
+                                flatRGBA.withUnsafeMutableBufferPointer { fRGBABuf in
+                                    origLuma.withUnsafeMutableBufferPointer { oLumaBuf in
+                                        flatLuma.withUnsafeMutableBufferPointer { fLumaBuf in
+                                            guard let bg = bgBuf.baseAddress,
+                                                  let fg = fgBuf.baseAddress,
+                                                  let ink = inkBuf.baseAddress,
+                                                  let xCnt = xCntBuf.baseAddress,
+                                                  let yCnt = yCntBuf.baseAddress,
+                                                  let oRGBA = oRGBABuf.baseAddress,
+                                                  let fRGBA = fRGBABuf.baseAddress,
+                                                  let oLuma = oLumaBuf.baseAddress,
+                                                  let fLuma = fLumaBuf.baseAddress else { return }
+                                            for y in 0..<h {
+                                                let yc = yCnt[y]
+                                                let rowStart = y &* w
+                                                for x in 0..<w {
+                                                    let i = rowStart &+ x
+                                                    let o = i &* 4
+                                                    let ic = ink[i]
+                                                    if ic == 0 {
+                                                        let r = bg[o], g = bg[o &+ 1], b = bg[o &+ 2]
+                                                        oRGBA[o] = r; oRGBA[o &+ 1] = g; oRGBA[o &+ 2] = b; oRGBA[o &+ 3] = 255
+                                                        fRGBA[o] = r; fRGBA[o &+ 1] = g; fRGBA[o &+ 2] = b; fRGBA[o &+ 3] = 255
+                                                        let lum = (299 &* Int(r) &+ 587 &* Int(g) &+ 114 &* Int(b)) / 1000
+                                                        let fLum = Float(lum)
+                                                        oLuma[i] = fLum
+                                                        fLuma[i] = fLum
+                                                        if lum < 128 { inkSource &+= 1; inkOutput &+= 1 }
+                                                    } else {
+                                                        let tc = xCnt[x] &* yc
+                                                        let alpha = tc > 0 ? min(1.0, Float(ic) / Float(tc)) : 0.0
+                                                        let invA = 1.0 - alpha
+                                                        let br = Float(bg[o]), bgg = Float(bg[o &+ 1]), bb = Float(bg[o &+ 2])
+                                                        let oR = UInt8(clamping: Int((invA * br + alpha * Float(fg[o]) + 0.5)))
+                                                        let oG = UInt8(clamping: Int((invA * bgg + alpha * Float(fg[o &+ 1]) + 0.5)))
+                                                        let oB = UInt8(clamping: Int((invA * bb + alpha * Float(fg[o &+ 2]) + 0.5)))
+                                                        let fR = UInt8(clamping: Int((invA * br + alpha * sR + 0.5)))
+                                                        let fG = UInt8(clamping: Int((invA * bgg + alpha * sG + 0.5)))
+                                                        let fB = UInt8(clamping: Int((invA * bb + alpha * sB + 0.5)))
+                                                        oRGBA[o] = oR; oRGBA[o &+ 1] = oG; oRGBA[o &+ 2] = oB; oRGBA[o &+ 3] = 255
+                                                        fRGBA[o] = fR; fRGBA[o &+ 1] = fG; fRGBA[o &+ 2] = fB; fRGBA[o &+ 3] = 255
+                                                        let lA = (299 &* Int(oR) &+ 587 &* Int(oG) &+ 114 &* Int(oB)) / 1000
+                                                        let lB = (299 &* Int(fR) &+ 587 &* Int(fG) &+ 114 &* Int(fB)) / 1000
+                                                        oLuma[i] = Float(lA)
+                                                        fLuma[i] = Float(lB)
+                                                        let d = abs(lA &- lB)
+                                                        if d > 15 { changed &+= 1 }
+                                                        totalAbsDiff += Double(d)
+                                                        if lA < 128 { inkSource &+= 1 }
+                                                        if lB < 128 { inkOutput &+= 1 }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard let ssim = QualityGates.ssimGlobalAndP05(
+            referenceLuma: origLuma, candidateLuma: flatLuma, width: w, height: h
+        ) else { return nil }
+
+        let census = ChromaCensus.measure(rgba: origRGBA, width: w, height: h)
+        var peakDeltaE: Double? = nil
+        if !census.isNeutral {
+            peakDeltaE = fastLayerPeakDeltaE76(
+                origRGBA: origRGBA,
+                flatRGBA: flatRGBA,
+                inkCellCount: grid.inkCellCount,
+                pixelCount: pixelCount)
+        }
+
+        let total = Double(max(pixelCount, 1))
+        return MRCPageQuality(
+            globalSSIM: ssim.global,
+            p05TileSSIM: ssim.p05,
+            changedAreaRatio: Double(changed) / total,
+            meanAbsDiff: totalAbsDiff / total,
+            inkDelta: Double(abs(inkSource - inkOutput)) / total,
+            peakDeltaE76: peakDeltaE)
+    }
+
+    /// Exact equivalent of `QualityGates.peakDeltaE76` for layer-space composites:
+    /// skips Lab math on non-ink pixels (where `origRGBA == flatRGBA`, ΔE == 0)
+    /// and uses the fast 4097-entry `fastSRGBToLab` LUT for ink pixels.
+    private static func fastLayerPeakDeltaE76(
+        origRGBA: [UInt8],
+        flatRGBA: [UInt8],
+        inkCellCount: [UInt32],
+        pixelCount: Int
+    ) -> Double {
+        guard pixelCount > 0 else { return 0 }
+        let minChroma = QualityGates.peakMinimumChroma
+        var histogram = [Int](repeating: 0, count: 256)
+        return origRGBA.withUnsafeBufferPointer { oBuf in
+            flatRGBA.withUnsafeBufferPointer { fBuf in
+                inkCellCount.withUnsafeBufferPointer { inkBuf in
+                    guard let orig = oBuf.baseAddress,
+                          let flat = fBuf.baseAddress,
+                          let ink = inkBuf.baseAddress else { return 0.0 }
+                    for i in 0..<pixelCount {
+                        let o = i &* 4
+                        let r = orig[o], g = orig[o &+ 1], b = orig[o &+ 2]
+                        let ch = Int(max(r, max(g, b)) &- min(r, min(g, b)))
+                        histogram[ch] &+= 1
+                    }
+                    let wanted = max(1, pixelCount / 100)
+                    var threshold = 255
+                    var covered = 0
+                    while threshold > minChroma {
+                        covered &+= histogram[threshold]
+                        if covered >= wanted { break }
+                        threshold &-= 1
+                    }
+
+                    var sum = 0.0
+                    var count = 0
+                    for i in 0..<pixelCount {
+                        let o = i &* 4
+                        let rA = orig[o], gA = orig[o &+ 1], bA = orig[o &+ 2]
+                        let chA = Int(max(rA, max(gA, bA)) &- min(rA, min(gA, bA)))
+                        if ink[i] == 0 {
+                            // Background-only pixel: orig == flat -> ΔE == 0.
+                            if chA >= threshold { count &+= 1 }
+                            continue
+                        }
+                        let rB = flat[o], gB = flat[o &+ 1], bB = flat[o &+ 2]
+                        let chB = Int(max(rB, max(gB, bB)) &- min(rB, min(gB, bB)))
+                        let isPeak = chA >= threshold || (chA < minChroma && chB >= minChroma)
+                        if !isPeak { continue }
+                        let labA = fastSRGBToLab(rA, gA, bA)
+                        let labB = fastSRGBToLab(rB, gB, bB)
+                        let dL = Double(labA.L - labB.L)
+                        let da = Double(labA.a - labB.a)
+                        let db = Double(labA.b - labB.b)
+                        sum += (dL * dL + da * da + db * db).squareRoot()
+                        count &+= 1
+                    }
+                    return count > 0 ? sum / Double(count) : 0.0
+                }
+            }
+        }
     }
 
     private static func makeProvision(
@@ -416,66 +779,136 @@ enum LayeredForegroundFlattener {
                                maskHeight: Int,
                                inkBit: UInt8,
                                pixels: ImagePixelSource) -> InkSample? {
-        let maxDim = max(foreground.width, foreground.height, 1)
-        let scale = min(1.0, Double(samplingMaxEdge) / Double(maxDim))
-        let sampleW = max(1, Int((Double(foreground.width) * scale).rounded()))
-        let sampleH = max(1, Int((Double(foreground.height) * scale).rounded()))
-        let sampleSize = PixelSize(width: sampleW, height: sampleH)
+        sampleInkColorWithGrid(foreground: foreground, maskBits: maskBits,
+                               maskWidth: maskWidth, maskHeight: maskHeight,
+                               inkBit: inkBit, pixels: pixels)?.0
+    }
+
+    /// Single-draw RGBA bitmap extraction directly into `[UInt8]` (alpha = 255),
+    /// eliminating the intermediate `ImageResampler.resize` + `rawBitmap` double draw.
+    private static func renderRGBA(_ image: CGImage, size: PixelSize) -> [UInt8]? {
+        let w = size.width, h = size.height
+        guard w > 0, h > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: w * h * 4)
+        let ok: Bool = buffer.withUnsafeMutableBytes { raw in
+            guard let ctx = CGContext(data: raw.baseAddress,
+                                      width: w, height: h,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? buffer : nil
+    }
+
+    private static func sampleInkColorWithGrid(foreground: PDFImageResource,
+                                               maskBits: Data,
+                                               maskWidth: Int,
+                                               maskHeight: Int,
+                                               inkBit: UInt8,
+                                               pixels: ImagePixelSource) -> (InkSample, SampleGrid)? {
+        let sampleSize = samplingGridSize(width: foreground.width,
+                                          height: foreground.height,
+                                          maxEdge: samplingMaxEdge)
+        let sampleW = sampleSize.width
+        let sampleH = sampleSize.height
 
         guard CompressionPlanner.canDecode(foreground, target: sampleSize, pixels: pixels),
               let decodedFG = pixels.decodedImage(for: foreground, target: sampleSize),
-              let fgResized = ImageResampler.resize(decodedFG, to: sampleSize, components: 3),
-              let fgRGB = ImageResampler.rawBitmap(fgResized, components: 3) else {
+              let fgRGBA = renderRGBA(decodedFG, size: sampleSize) else {
             return nil
         }
 
         let pixelCount = sampleW * sampleH
-        guard fgRGB.count >= pixelCount * 3 else { return nil }
+        guard fgRGBA.count >= pixelCount * 4 else { return nil }
 
-        // Downsample 1-bit mask onto (sampleW, sampleH) by counting ink bits per box cell.
         let maskRowBytes = (maskWidth + 7) / 8
         guard maskBits.count >= maskRowBytes * maskHeight else { return nil }
 
-        var inkCellCount = [UInt32](repeating: 0, count: pixelCount)
-        var totalCellCount = [UInt32](repeating: 0, count: pixelCount)
-        let xMap = (0..<maskWidth).map { $0 * sampleW / maskWidth }
+        // Separable 1D cell counts: `totalCellCount(sx, sy) = xCellCount[sx] * yCellCount[sy]`.
+        var xMap = [Int](repeating: 0, count: maskWidth)
+        var xCellCount = [UInt32](repeating: 0, count: sampleW)
+        for x in 0..<maskWidth {
+            let sx = x * sampleW / maskWidth
+            xMap[x] = sx
+            xCellCount[sx] &+= 1
+        }
+        var yCellCount = [UInt32](repeating: 0, count: sampleH)
+        for y in 0..<maskHeight {
+            let sy = y * sampleH / maskHeight
+            yCellCount[sy] &+= 1
+        }
 
+        // Fast 1-bit mask downsampling: skip 64-pixel zero chunks in 1 instruction
+        // and iterate only set bits via `leadingZeroBitCount`.
+        var inkCellCount = [UInt32](repeating: 0, count: pixelCount)
         maskBits.withUnsafeBytes { rawBuf in
-            guard let src = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            inkCellCount.withUnsafeMutableBufferPointer { inkBuf in
-                totalCellCount.withUnsafeMutableBufferPointer { totBuf in
-                    guard let inkPtr = inkBuf.baseAddress, let totPtr = totBuf.baseAddress else { return }
+            guard let base = rawBuf.baseAddress else { return }
+            let src = base.assumingMemoryBound(to: UInt8.self)
+            xMap.withUnsafeBufferPointer { xMapBuf in
+                inkCellCount.withUnsafeMutableBufferPointer { inkBuf in
+                    guard let xMapPtr = xMapBuf.baseAddress,
+                          let inkPtr = inkBuf.baseAddress else { return }
                     let xorByte: UInt8 = inkBit == 1 ? 0x00 : 0xFF
+                    let xorWord: UInt64 = inkBit == 1 ? 0 : ~0
                     let trailingBits = maskWidth & 7
                     let lastByteMask: UInt8 = trailingBits == 0 ? 0xFF : (UInt8(0xFF) << UInt8(8 - trailingBits))
+                    let fullWords = max(0, (maskRowBytes - 1) >> 3)
+                    let tailStart = fullWords &<< 3
+
                     for y in 0..<maskHeight {
                         let sy = y * sampleH / maskHeight
                         let rowBase = sy &* sampleW
-                        let srcRow = src + y * maskRowBytes
-                        for byteIdx in 0..<maskRowBytes {
-                            var bits = srcRow[byteIdx] ^ xorByte
-                            if byteIdx == maskRowBytes - 1 { bits &= lastByteMask }
-                            let xStart = byteIdx &<< 3
-                            let xEnd = min(maskWidth, xStart + 8)
-                            // Increment total cell counts for this byte's pixels.
-                            for x in xStart..<xEnd {
-                                totPtr[rowBase &+ xMap[x]] &+= 1
-                            }
-                            if bits != 0 {
-                                for bit in 0..<(xEnd - xStart) where (bits & (0x80 >> UInt8(bit))) != 0 {
-                                    inkPtr[rowBase &+ xMap[xStart &+ bit]] &+= 1
+                        let rowOffset = y &* maskRowBytes
+                        let srcRow = src + rowOffset
+
+                        var byteIdx = 0
+                        for _ in 0..<fullWords {
+                            let word = base.loadUnaligned(fromByteOffset: rowOffset &+ byteIdx,
+                                                          as: UInt64.self) ^ xorWord
+                            if word != 0 {
+                                let end = byteIdx &+ 8
+                                var b = byteIdx
+                                while b < end {
+                                    var bits = srcRow[b] ^ xorByte
+                                    if bits != 0 {
+                                        let xStart = b &<< 3
+                                        while bits != 0 {
+                                            let bit = bits.leadingZeroBitCount
+                                            inkPtr[rowBase &+ xMapPtr[xStart &+ bit]] &+= 1
+                                            bits &= ~(UInt8(0x80) >> UInt8(bit))
+                                        }
+                                    }
+                                    b &+= 1
                                 }
                             }
+                            byteIdx &+= 8
+                        }
+
+                        var b = tailStart
+                        while b < maskRowBytes {
+                            var bits = srcRow[b] ^ xorByte
+                            if b == maskRowBytes &- 1 { bits &= lastByteMask }
+                            if bits != 0 {
+                                let xStart = b &<< 3
+                                while bits != 0 {
+                                    let bit = bits.leadingZeroBitCount
+                                    inkPtr[rowBase &+ xMapPtr[xStart &+ bit]] &+= 1
+                                    bits &= ~(UInt8(0x80) >> UInt8(bit))
+                                }
+                            }
+                            b &+= 1
                         }
                     }
                 }
             }
         }
-
         let comps = foreground.pixelColorSpace.componentCount == 1 ? 1 : 3
 
-        // Include every ink-containing cell, not just thick text strokes:
-        // otherwise sparse colored diagram lines can disappear from the census.
         var inkIndices: [Int] = []
         inkIndices.reserveCapacity(pixelCount / 8)
         var histR = [Int](repeating: 0, count: 256)
@@ -484,31 +917,38 @@ enum LayeredForegroundFlattener {
         var fullInkPixels: UInt64 = 0
         var totalHistWeight = 0
 
-        fgRGB.withUnsafeBytes { rawBuf in
-            guard let rgb = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for i in 0..<pixelCount {
-                let ic = inkCellCount[i]
-                fullInkPixels &+= UInt64(ic)
-                let tc = totalCellCount[i]
-                if tc > 0 && ic > 0 {
-                    inkIndices.append(i)
-                    let weight = Int(ic)
-                    totalHistWeight &+= weight
-                    let o = i &* 3
-                    histR[Int(rgb[o])] &+= weight
-                    histG[Int(rgb[o &+ 1])] &+= weight
-                    histB[Int(rgb[o &+ 2])] &+= weight
+        fgRGBA.withUnsafeBufferPointer { rgbBuf in
+            inkCellCount.withUnsafeBufferPointer { inkBuf in
+                guard let rgba = rgbBuf.baseAddress,
+                      let ink = inkBuf.baseAddress else { return }
+                for i in 0..<pixelCount {
+                    let ic = ink[i]
+                    if ic > 0 {
+                        fullInkPixels &+= UInt64(ic)
+                        inkIndices.append(i)
+                        let weight = Int(ic)
+                        totalHistWeight &+= weight
+                        let o = i &* 4
+                        histR[Int(rgba[o])] &+= weight
+                        histG[Int(rgba[o &+ 1])] &+= weight
+                        histB[Int(rgba[o &+ 2])] &+= weight
+                    }
                 }
             }
         }
 
+        let grid = SampleGrid(width: sampleW, height: sampleH,
+                              fgRGBA: fgRGBA, inkCellCount: inkCellCount,
+                              xCellCount: xCellCount, yCellCount: yCellCount)
+
         let inkCount = inkIndices.count
         let inkFraction = Double(fullInkPixels) / Double(max(maskWidth * maskHeight, 1))
         if inkCount == 0 {
-            return InkSample(components: comps, red: 0, green: 0, blue: 0,
-                             inkFraction: 0, deltaEMedian: 0,
-                             deltaEP95: 0, deltaEP99: 0,
-                             chromaSpreadP95: 0, chromaSpreadP99: 0, chromaSpreadP998: 0)
+            let empty = InkSample(components: comps, red: 0, green: 0, blue: 0,
+                                  inkFraction: 0, deltaEMedian: 0,
+                                  deltaEP95: 0, deltaEP99: 0,
+                                  chromaSpreadP95: 0, chromaSpreadP99: 0, chromaSpreadP998: 0)
+            return (empty, grid)
         }
 
         func histogramMedian(_ hist: [Int], total: Int) -> UInt8 {
@@ -524,63 +964,96 @@ enum LayeredForegroundFlattener {
         let medR = histogramMedian(histR, total: totalHistWeight)
         let medG = histogramMedian(histG, total: totalHistWeight)
         let medB = histogramMedian(histB, total: totalHistWeight)
-        let medLab = sRGBToLab(medR, medG, medB)
+        let medLab = fastSRGBToLab(medR, medG, medB)
 
-        // Pass 2: CIE ΔE76 and chromatic spread ΔC_ab from median ink colour.
-        var deltaEs = [Double](repeating: 0, count: inkCount)
-        var deltaCs = [Double](repeating: 0, count: inkCount)
-        fgRGB.withUnsafeBytes { rawBuf in
-            guard let rgb = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for k in 0..<inkCount {
-                let o = inkIndices[k] &* 3
-                let lab = sRGBToLab(rgb[o], rgb[o &+ 1], rgb[o &+ 2])
-                let dL = lab.L - medLab.L
-                let da = lab.a - medLab.a
-                let db = lab.b - medLab.b
-                deltaEs[k] = (dL * dL + da * da + db * db).squareRoot()
-                deltaCs[k] = (da * da + db * db).squareRoot()
+        // Pass 2: fast LUT-based CIE ΔE76 & ΔC_ab accumulated into 0.1-unit
+        // fixed-point histograms (2048 bins -> O(N) percentiles, zero sort).
+        let histBins = 2048
+        var histDE = [Int](repeating: 0, count: histBins)
+        var histDC = [Int](repeating: 0, count: histBins)
+        fgRGBA.withUnsafeBufferPointer { rgbBuf in
+            inkIndices.withUnsafeBufferPointer { idxBuf in
+                histDE.withUnsafeMutableBufferPointer { deBuf in
+                    histDC.withUnsafeMutableBufferPointer { dcBuf in
+                        guard let rgba = rgbBuf.baseAddress,
+                              let indices = idxBuf.baseAddress,
+                              let dePtr = deBuf.baseAddress,
+                              let dcPtr = dcBuf.baseAddress else { return }
+                        for k in 0..<inkCount {
+                            let o = indices[k] &* 4
+                            let lab = fastSRGBToLab(rgba[o], rgba[o &+ 1], rgba[o &+ 2])
+                            let dL = lab.L - medLab.L
+                            let da = lab.a - medLab.a
+                            let db = lab.b - medLab.b
+                            let dc2 = da * da + db * db
+                            let de = (dL * dL + dc2).squareRoot()
+                            let dc = dc2.squareRoot()
+                            let deBin = min(histBins &- 1, Int(de * 10.0 + 0.5))
+                            let dcBin = min(histBins &- 1, Int(dc * 10.0 + 0.5))
+                            dePtr[deBin] &+= 1
+                            dcPtr[dcBin] &+= 1
+                        }
+                    }
+                }
             }
         }
-        deltaEs.sort()
-        deltaCs.sort()
 
-        func percentile(_ sorted: [Double], _ p: Double) -> Double {
-            guard !sorted.isEmpty else { return 0 }
-            let idx = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * p).rounded())))
-            return sorted[idx]
+        func histogramPercentile(_ hist: [Int], count: Int, _ p: Double) -> Double {
+            let target = min(count - 1, max(0, Int((Double(count - 1) * p).rounded())))
+            var acc = 0
+            for bin in 0..<hist.count {
+                acc += hist[bin]
+                if acc > target { return Double(bin) * 0.1 }
+            }
+            return Double(hist.count - 1) * 0.1
         }
 
-        return InkSample(
+        let sample = InkSample(
             components: comps,
             red: medR, green: medG, blue: medB,
             inkFraction: inkFraction,
-            deltaEMedian: percentile(deltaEs, 0.50),
-            deltaEP95: percentile(deltaEs, 0.95),
-            deltaEP99: percentile(deltaEs, 0.99),
-            chromaSpreadP95: percentile(deltaCs, 0.95),
-            chromaSpreadP99: percentile(deltaCs, 0.99),
-            chromaSpreadP998: percentile(deltaCs, 0.998))
+            deltaEMedian: histogramPercentile(histDE, count: inkCount, 0.50),
+            deltaEP95: histogramPercentile(histDE, count: inkCount, 0.95),
+            deltaEP99: histogramPercentile(histDE, count: inkCount, 0.99),
+            chromaSpreadP95: histogramPercentile(histDC, count: inkCount, 0.95),
+            chromaSpreadP99: histogramPercentile(histDC, count: inkCount, 0.99),
+            chromaSpreadP998: histogramPercentile(histDC, count: inkCount, 0.998))
+        return (sample, grid)
     }
 
-    // MARK: Fast sRGB → CIE L*a*b* (D65)
+    // MARK: Fast sRGB → CIE L*a*b* (D65, LUT-accelerated)
 
-    private static let srgbLinearLUT: [Double] = (0..<256).map { i in
+    private static let srgbLinearLUT: [Float] = (0..<256).map { i in
         let c = Double(i) / 255.0
-        return c > 0.04045 ? pow((c + 0.055) / 1.055, 2.4) : c / 12.92
+        return Float(c > 0.04045 ? pow((c + 0.055) / 1.055, 2.4) : c / 12.92)
     }
 
-    private static func labF(_ t: Double) -> Double {
-        t > 0.008856 ? cbrt(t) : 7.787 * t + 16.0 / 116.0
+    /// 4097-entry Float LUT for CIE Lab `f(t)` over `t ∈ [0, 1.024]` with linear
+    /// interpolation (max Lab error < 0.005, replaces 3 `cbrt()` calls per pixel).
+    private static let labFScale: Float = 4000.0
+    private static let labFLUT: [Float] = (0...4096).map { i in
+        let t = Double(i) / 4000.0
+        return Float(t > 0.008856 ? cbrt(t) : 7.787 * t + 16.0 / 116.0)
     }
 
-    private static func sRGBToLab(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> (L: Double, a: Double, b: Double) {
+    @inline(__always)
+    private static func fastLabF(_ t: Float) -> Float {
+        let scaled = max(0.0, min(4095.0, t * labFScale))
+        let idx = Int(scaled)
+        let frac = scaled - Float(idx)
+        let a = labFLUT[idx]
+        return a + (labFLUT[idx &+ 1] - a) * frac
+    }
+
+    @inline(__always)
+    private static func fastSRGBToLab(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> (L: Float, a: Float, b: Float) {
         let rl = srgbLinearLUT[Int(r)]
         let gl = srgbLinearLUT[Int(g)]
         let bl = srgbLinearLUT[Int(b)]
-        let x = (0.4124 * rl + 0.3576 * gl + 0.1805 * bl) / 0.95047
+        let x = (0.4124 * rl + 0.3576 * gl + 0.1805 * bl) * (1.0 / 0.95047)
         let y = (0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
-        let z = (0.0193 * rl + 0.1192 * gl + 0.9505 * bl) / 1.08883
-        let fx = labF(x), fy = labF(y), fz = labF(z)
+        let z = (0.0193 * rl + 0.1192 * gl + 0.9505 * bl) * (1.0 / 1.08883)
+        let fx = fastLabF(x), fy = fastLabF(y), fz = fastLabF(z)
         return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
     }
 

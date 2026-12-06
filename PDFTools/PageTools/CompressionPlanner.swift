@@ -703,7 +703,23 @@ enum CompressionPlanner {
         // Gruppenmitglieder. Ohne es fiel für sie die MRC-Regel (H1) anders
         // aus als für die acht geprüften Seiten derselben Gruppe.
         var groupDocumentScan: [Int: Bool] = [:]
-        let groups = Dictionary(grouping: resources.indices) { index -> String in
+        // Exclude resources that already carry a verified flattened-FG candidate from
+        // C3 group sampling: CandidateGenerator skips full-res JPEG search for them
+        // anyway, and including their ~14 B savings in the 8-page sample would inflate
+        // the projected group gain and disable C3 keepOnly on remaining non-flattened
+        // group members (e.g. color illustration plates in mixed books).
+        let groupableIndices = resources.indices.filter { index in
+            let r = resources[index]
+            let rid = CandidateSet.resourceID(for: r.objectID)
+            guard let mrc = mrcByResource[rid], !mrc.isEmpty else { return true }
+            let hasVerifiedFlattened = mrc.contains { entry in
+                guard case .mrc(let desc) = entry.candidate.kind,
+                      desc.flattenedForeground != nil else { return false }
+                return r.encodedByteCount < 0 || entry.candidate.metrics.encodedBytes < r.encodedByteCount
+            }
+            return !hasVerifiedFlattened
+        }
+        let groups = Dictionary(grouping: groupableIndices) { index -> String in
             let r = resources[index]
             return "\(r.width)x\(r.height)/\(r.bitsPerComponent)/\(r.filters)/\(r.colorSpace)"
         }

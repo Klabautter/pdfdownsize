@@ -794,6 +794,22 @@ enum QualityGates {
                 edgeDensities: nil, textTileFlags: nil, colorCache: nil)
     }
 
+    /// Lightweight global + p05-tile SSIM directly on matching 8-aligned luma buffers,
+    /// reusing the exact same SIMD8 window SSIM and 8×8 tile aggregation as `measure`.
+    static func ssimGlobalAndP05(referenceLuma: [Float],
+                                 candidateLuma: [Float],
+                                 width: Int, height: Int) -> (global: Double, p05: Double)? {
+        guard width >= 8, height >= 8 else { return nil }
+        let windows = windowSSIMs(referenceLuma, candidateLuma, width: width, height: height)
+        guard !windows.isEmpty else { return nil }
+        var globalSum: Float = 0
+        vDSP_sve(windows, 1, &globalSum, vDSP_Length(windows.count))
+        let global = Double(globalSum) / Double(windows.count)
+        let tiles = tileScores(windows: windows, width: width, height: height)
+        let p05 = Self.percentile05(of: tiles.map { Double($0.score) })
+        return (global, p05)
+    }
+
     // MARK: Kacheln
 
     /// 5.-Perzentil (nearest rank) der Kachel-SSIMs.
