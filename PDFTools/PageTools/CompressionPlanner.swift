@@ -696,17 +696,81 @@ enum CompressionPlanner {
         }
         let denominator = documentBytes > 0
             ? documentBytes : resources.reduce(0) { $0 + max(0, $1.encodedByteCount) }
+        let parallelScheduler: PixelWorkScheduler? = options.featureFlags.pixelBudgetScheduler
+            ? PixelWorkScheduler(
+                budgetBytes: PixelWorkScheduler.resolvedBudget(
+                    optionsBytes: options.pixelBudgetBytes))
+            : nil
+        let parallelSlots = options.featureFlags.pixelBudgetScheduler
+            ? DispatchSemaphore(value: PixelWorkScheduler.maximumActiveJobs)
+            : nil
+
         for (_, members) in groups where members.count > Self.sampleGroupThreshold {
             if let isCancelled, isCancelled() { throw CancellationError() }
             let picks = (0..<Self.sampleSize).map { members[$0 * members.count / Self.sampleSize] }
+            let sampled: [CandidateGenerator.Generated]
+            if let scheduler = parallelScheduler, let slots = parallelSlots, picks.count > 1 {
+                let group = DispatchGroup()
+                let lock = NSLock()
+                nonisolated(unsafe) var caught: Error?
+                nonisolated(unsafe) var sampleResults = [CandidateGenerator.Generated?](
+                    repeating: nil, count: picks.count)
+                var cancelledWhileDispatching = false
+                for (offset, pick) in picks.enumerated() {
+                    if let isCancelled, isCancelled() {
+                        cancelledWhileDispatching = true
+                        break
+                    }
+                    let resource = resources[pick]
+                    let mrcCandidates = mrcByResource[
+                        CandidateSet.resourceID(for: resource.objectID)] ?? []
+                    let estimate = PixelWorkScheduler.estimatedWorkingBytes(
+                        source: PixelSize(width: resource.width, height: resource.height),
+                        target: CompressionPlanner.plannedSize(for: resource,
+                                                                options: imageOptions)
+                            ?? PixelSize(width: resource.width, height: resource.height))
+                    group.enter()
+                    slots.wait()
+                    let lease = scheduler.acquireBlocking(bytes: estimate)
+                    DispatchQueue(label: "pdftools.sample.\(pick)",
+                                  qos: .userInitiated).async {
+                        defer { slots.signal(); group.leave(); lease.release() }
+                        ParallelWork.Slots.enter()
+                        defer { ParallelWork.Slots.leave() }
+                        do {
+                            if let isCancelled, isCancelled() { throw CancellationError() }
+                            let generated = autoreleasepool {
+                                generate(resource, mrcCandidates: mrcCandidates)
+                            }
+                            lock.lock()
+                            sampleResults[offset] = generated
+                            lock.unlock()
+                        } catch {
+                            lock.lock()
+                            if caught == nil { caught = error }
+                            lock.unlock()
+                        }
+                    }
+                }
+                group.wait()
+                if cancelledWhileDispatching || isCancelled?() == true { throw CancellationError() }
+                if let caught { throw caught }
+                sampled = sampleResults.compactMap { $0 }
+            } else {
+                sampled = try picks.map { pick in
+                    if let isCancelled, isCancelled() { throw CancellationError() }
+                    let resource = resources[pick]
+                    let mrcCandidates = mrcByResource[
+                        CandidateSet.resourceID(for: resource.objectID)] ?? []
+                    return autoreleasepool { generate(resource, mrcCandidates: mrcCandidates) }
+                }
+            }
             var sampledOriginal = 0
             var sampledBest = 0
-            for pick in picks {
-                let resource = resources[pick]
-                let mrcCandidates = mrcByResource[CandidateSet.resourceID(for: resource.objectID)] ?? []
-                let generated = autoreleasepool { generate(resource, mrcCandidates: mrcCandidates) }
+            for (pick, generated) in zip(picks, sampled) {
                 precomputed[pick] = generated
-                let keepBytes = generated.set.keepCandidate?.metrics.encodedBytes ?? resource.encodedByteCount
+                let keepBytes = generated.set.keepCandidate?.metrics.encodedBytes
+                    ?? resources[pick].encodedByteCount
                 let best = generated.set.candidates.map(\.metrics.encodedBytes).min() ?? keepBytes
                 sampledOriginal += keepBytes
                 sampledBest += min(best, keepBytes)
@@ -755,10 +819,10 @@ enum CompressionPlanner {
         // Parallel unter dem Scheduler (§15.2/§15.4). Dispatch statt
         // TaskGroup: Die Jobs blockieren bewusst auf der Bridge-Sperre und
         // im Budget – Cooperative Threads wären dort fehl am Platz.
-        let scheduler = PixelWorkScheduler(
+        let scheduler = parallelScheduler ?? PixelWorkScheduler(
             budgetBytes: PixelWorkScheduler.resolvedBudget(
                 optionsBytes: options.pixelBudgetBytes))
-        let slots = DispatchSemaphore(value: PixelWorkScheduler.maximumActiveJobs)
+        let slots = parallelSlots ?? DispatchSemaphore(value: PixelWorkScheduler.maximumActiveJobs)
         let group = DispatchGroup()
         let lock = NSLock()
         // Hinter `lock` (G6: deshalb `nonisolated(unsafe)`, wie ParallelWork).
@@ -931,17 +995,21 @@ enum CompressionPlanner {
             }
         }
 
-        // Kandidat 2: lossless JBIG2, zwei Kodierer, beide hinter dem
-        // PDFKit-Render-Gate (der Dekodierer – nicht der Kodierer – muss
-        // die Pixel zurückgeben):
-        //   a) Symbolpfad mit Globals – auf Text deutlich kleiner, aber der
-        //      Symbolklassifizierer führt ÄHNLICHE Glyphen zusammen
-        //      (Schwellwertbereich 0.4–0.98, exakte Klassen sind nicht
-        //      einstellbar) und ist deshalb nicht bitidentisch garantiert.
-        //      Er bestreitet den Race nur, wenn das Gate ihn durchlässt.
-        //   b) Generische Region – reine Entropiekodierung des exakten
-        //      Bitmaps, konstruktiv verlustfrei, ohne Globals.
-        if let jbig2 = BilevelCodec.encodeJBIG2(buffer) {
+        // Generic JBIG2 comes first. The generic region is exact for every
+        // bitmap and won almost every bilevel image in the 16-document trace.
+        // Symbol JBIG2 still races as a fallback when neither G4 nor generic
+        // JBIG2 beats the original.
+        if let generic = BilevelCodec.encodeJBIG2Generic(buffer) {
+            if tryJBIG2(page: generic, globals: Data(), size: generic.count,
+                        buffer: buffer, objectID: objectID, original: original,
+                        best: &best) {
+                gateRejected = true
+            }
+        }
+
+        // Kandidat 2: lossless JBIG2 symbol pass, behind the render gate
+        // (fallback only when generic/G4 did not already beat the original).
+        if best == nil, let jbig2 = BilevelCodec.encodeJBIG2(buffer) {
             let size = jbig2.page.count + jbig2.globals.count
             if tryJBIG2(page: jbig2.page, globals: jbig2.globals, size: size,
                         buffer: buffer, objectID: objectID, original: original,
@@ -949,12 +1017,6 @@ enum CompressionPlanner {
                 gateRejected = true
             }
         }
-        if let generic = BilevelCodec.encodeJBIG2Generic(buffer) {
-            _ = tryJBIG2(page: generic, globals: Data(), size: generic.count,
-                         buffer: buffer, objectID: objectID, original: original,
-                         best: &best)
-        }
-
         guard let winner = best else {
             // Den Grund behält der Plan: kein bitidenter Kandidat war
             // kleiner als das Original (Never-Grow), oder das Gate hat

@@ -256,31 +256,78 @@ enum BilevelCodec {
 enum BilevelRenderGate {
 
     /// `nil` = PDFKit konnte nicht liefern; der Kandidat gilt als ungültig.
+    /// Rendert das 1-Bit-/DeviceGray-Raster direkt in einen 8-Bit-Graupuffer
+    /// (4× weniger Speicherbandbreite als RGBA, ohne AppKit-Wrapper) und
+    /// vergleicht mit exakt derselben 0,5-Schwelle (`gray < 128` ⇔ `g/255 < 0,5`).
     static func decodedBuffer(page: Data, globals: Data?,
                               width: Int, height: Int) -> BilevelBuffer? {
-        guard let document = PDFDocument(data: gatePDF(page: page,
+        guard width > 0, height > 0,
+              let document = PDFDocument(data: gatePDF(page: page,
                                                        globals: globals,
                                                        width: width,
                                                        height: height)),
               let pdfPage = document.page(at: 0) else { return nil }
         return autoreleasepool {
-            guard let rep = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: width, pixelsHigh: height,
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                isPlanar: false, colorSpaceName: .deviceRGB,
-                bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
-            rep.size = NSSize(width: width, height: height)
-            NSGraphicsContext.saveGraphicsState()
-            defer { NSGraphicsContext.restoreGraphicsState() }
-            guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-            NSGraphicsContext.current = context
-            let cg = context.cgContext
-            cg.setFillColor(CGColor(gray: 1, alpha: 1))
-            cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            pdfPage.draw(with: .mediaBox, to: cg)
-            return inkBuffer(from: rep, width: width, height: height)
+            let bytesPerRow = width
+            var gray = Data(count: bytesPerRow * height)
+            let drawn: Bool = gray.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress,
+                      let cg = CGContext(data: base,
+                                         width: width, height: height,
+                                         bitsPerComponent: 8,
+                                         bytesPerRow: bytesPerRow,
+                                         space: CGColorSpaceCreateDeviceGray(),
+                                         bitmapInfo: CGImageAlphaInfo.none.rawValue)
+                else { return false }
+                cg.setFillColor(gray: 1, alpha: 1)
+                cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                pdfPage.draw(with: .mediaBox, to: cg)
+                return true
+            }
+            guard drawn else { return nil }
+            return inkBuffer(fromGray8: gray, bytesPerRow: bytesPerRow,
+                             width: width, height: height)
         }
+    }
+
+    static func inkBuffer(fromGray8 gray: Data, bytesPerRow: Int,
+                          width: Int, height: Int) -> BilevelBuffer? {
+        let rowBytes = BilevelBuffer.rowBytes(width: width)
+        var data = Data(count: rowBytes * height)
+        gray.withUnsafeBytes { srcRaw in
+            data.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                let fullBytes = width >> 3
+                let tailBits = width & 7
+                for y in 0..<height {
+                    let srcRow = srcBase + y &* bytesPerRow
+                    let dstRow = dstBase + y &* rowBytes
+                    for b in 0..<fullBytes {
+                        let x = b &* 8
+                        var out: UInt8 = 0
+                        if srcRow[x] < 128 { out |= 0x80 }
+                        if srcRow[x &+ 1] < 128 { out |= 0x40 }
+                        if srcRow[x &+ 2] < 128 { out |= 0x20 }
+                        if srcRow[x &+ 3] < 128 { out |= 0x10 }
+                        if srcRow[x &+ 4] < 128 { out |= 0x08 }
+                        if srcRow[x &+ 5] < 128 { out |= 0x04 }
+                        if srcRow[x &+ 6] < 128 { out |= 0x02 }
+                        if srcRow[x &+ 7] < 128 { out |= 0x01 }
+                        dstRow[b] = out
+                    }
+                    if tailBits > 0 {
+                        let x0 = fullBytes &* 8
+                        var out: UInt8 = 0
+                        for bit in 0..<tailBits {
+                            if srcRow[x0 &+ bit] < 128 { out |= UInt8(0x80 >> bit) }
+                        }
+                        dstRow[fullBytes] = out
+                    }
+                }
+            }
+        }
+        return BilevelBuffer(width: width, height: height, data: data)
     }
 
     private static func gatePDF(page: Data, globals: Data?,
