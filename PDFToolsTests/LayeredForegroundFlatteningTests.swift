@@ -15,8 +15,21 @@ import PDFKit
 
     /// Builds a synthetic layered-scan PDF: low-res warm-paper BG + full-res
     /// RGB FG masked by a 1-bit `/SMask` (or explicit 1-bit `/ImageMask` `/Mask`).
+    /// Degenerate SMask variants reproducing the Package 5b `[0,0,0]` regression.
+    enum MaskOverride {
+        case none
+        /// Every SMask sample 0 (no ink) – what CoreGraphics' failed JBIG2
+        /// decode (all-0xFF) looks like under `/Decode [1 0]`.
+        case empty
+        /// Every SMask sample 1 (all ink).
+        case full
+        /// Undecodable JBIG2Decode SMask with `/Decode [1 0]` (Euclid/Darwin shape).
+        case brokenJBIG2
+    }
+
     private static func makeLayeredScanPDF(coloredDiagram: Bool,
-                                           useExplicitMask: Bool = false) throws -> URL {
+                                           useExplicitMask: Bool = false,
+                                           maskOverride: MaskOverride = .none) throws -> URL {
         let fgW = 240, fgH = 320
         let bgW = 80, bgH = 107
 
@@ -79,6 +92,11 @@ import PDFKit
                 }
             }
         }
+        switch maskOverride {
+        case .empty: maskRaw = Data(count: rowBytes * fgH)
+        case .full: maskRaw = Data(repeating: 0xFF, count: rowBytes * fgH)
+        case .none, .brokenJBIG2: break
+        }
         let fgFlate = try #require(ImageProcessor.flateBest(fgRaw))
         let maskFlate = try #require(ImageProcessor.flateBest(maskRaw))
 
@@ -93,7 +111,20 @@ import PDFKit
                 + "/BitsPerComponent 1/Filter/FlateDecode"
             : "/Type/XObject/Subtype/Image/Width \(fgW)/Height \(fgH)"
                 + "/BitsPerComponent 1/ColorSpace/DeviceGray/Filter/FlateDecode"
-        let maskObj = b.addStream(dictionary: maskDict, data: maskFlate)
+        let maskObj: Int
+        if maskOverride == .brokenJBIG2 {
+            // Embedded-stream JBIG2 page whose generic region references a
+            // symbol dictionary that does not exist – CoreGraphics logs an
+            // error and does not decode the real strokes.
+            var junk = Data([0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13])
+            junk.append(contentsOf: (0..<512).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ 11) })
+            maskObj = b.addStream(
+                dictionary: "/Type/XObject/Subtype/Image/Width \(fgW)/Height \(fgH)"
+                    + "/BitsPerComponent 1/ColorSpace/DeviceGray/Decode[1 0]/Filter/JBIG2Decode",
+                data: junk)
+        } else {
+            maskObj = b.addStream(dictionary: maskDict, data: maskFlate)
+        }
         let maskRefKey = useExplicitMask ? "/Mask \(maskObj) 0 R" : "/SMask \(maskObj) 0 R"
         let fgObj = b.addStream(
             dictionary: "/Type/XObject/Subtype/Image/Width \(fgW)/Height \(fgH)"
@@ -316,5 +347,138 @@ import PDFKit
         #expect(!LayeredForegroundFlattener.areLayersAligned(fg: fg, bg: bgShifted))
         #expect(LayeredForegroundFlattener.areLayersAligned(fg: fgRotatedMatch, bg: bgRotatedMatch))
         #expect(!LayeredForegroundFlattener.areLayersAligned(fg: fg, bg: bgNil))
+    }
+
+    // MARK: Package 5b `[0,0,0]` regression guards
+
+    private static func smartFlattens(_ input: URL, label: String) throws -> (Bool, URL) {
+        let out = tempURL(label)
+        let opts = CompressionOptions.make(mode: .smart, customConfig: nil,
+                                           stripMetadata: false, linearize: false)
+        let outcome = try CompressionPipeline.run(inputURL: input, outputURL: out, options: opts)
+        let flattened = outcome.plan.actions.contains { action in
+            if case .mrc(_, let desc, _, _) = action { return desc.flattenedForeground != nil }
+            return false
+        }
+        return (flattened, out)
+    }
+
+    @Test func emptyMaskIsNeverFlattenedToBlack() throws {
+        // Before the fix: zero ink -> InkSample [0,0,0] with zero spread ->
+        // isMonochrome -> layer-space QA compared the page with itself (SSIM 1.0).
+        for coloured in [false, true] {
+            let input = try Self.makeLayeredScanPDF(coloredDiagram: coloured, maskOverride: .empty)
+            defer { try? FileManager.default.removeItem(at: input) }
+            let (flattened, out) = try Self.smartFlattens(input, label: "empty-mask")
+            defer { try? FileManager.default.removeItem(at: out) }
+            #expect(!flattened, "Zero-ink mask must fail closed (KEEP), coloured=\(coloured)")
+            let fgRes = try PDFCoreDocument(path: out.path).imageResources().first { $0.hasSoftMask }
+            #expect(fgRes?.width == 240 && fgRes?.height == 320)
+        }
+    }
+
+    @Test func fullInkMaskIsNeverFlattened() throws {
+        let input = try Self.makeLayeredScanPDF(coloredDiagram: false, maskOverride: .full)
+        defer { try? FileManager.default.removeItem(at: input) }
+        let (flattened, out) = try Self.smartFlattens(input, label: "full-mask")
+        defer { try? FileManager.default.removeItem(at: out) }
+        #expect(!flattened, "All-ink mask is an untrustworthy decode and must stay KEEP")
+    }
+
+    @Test func undecodableJBIG2MaskFailsClosed() throws {
+        // Euclid p185 / Darwin p39 shape: JBIG2 SMask with /Decode [1 0] that
+        // CoreGraphics cannot decode; it hands back an all-0xFF buffer.
+        for coloured in [false, true] {
+            let input = try Self.makeLayeredScanPDF(coloredDiagram: coloured, maskOverride: .brokenJBIG2)
+            defer { try? FileManager.default.removeItem(at: input) }
+            let (flattened, out) = try Self.smartFlattens(input, label: "broken-jbig2")
+            defer { try? FileManager.default.removeItem(at: out) }
+            #expect(!flattened, "Undecodable JBIG2 mask must never flatten, coloured=\(coloured)")
+            let fgRes = try PDFCoreDocument(path: out.path).imageResources().first { $0.hasSoftMask }
+            #expect(fgRes?.width == 240 && fgRes?.height == 320,
+                    "Foreground must survive byte-for-byte dimensions when the mask is undecodable")
+        }
+    }
+
+    @Test func uniformOneBitMaskDetection() {
+        // 13 px wide -> 2 bytes per row, 3 padding bits in the last byte.
+        let w = 13, h = 4, rb = 2
+        #expect(LayeredForegroundFlattener.isUniformOneBitMask(Data(repeating: 0xFF, count: rb * h), width: w, height: h))
+        #expect(LayeredForegroundFlattener.isUniformOneBitMask(Data(count: rb * h), width: w, height: h))
+        // All valid samples 1, padding bits 0 -> still uniform.
+        var padded = Data(count: rb * h)
+        for y in 0..<h { padded[y * rb] = 0xFF; padded[y * rb + 1] = 0xF8 }
+        #expect(LayeredForegroundFlattener.isUniformOneBitMask(padded, width: w, height: h))
+        // Padding garbage only -> still uniform.
+        var junkPad = Data(count: rb * h)
+        junkPad[rb * h - 1] = 0x07
+        #expect(LayeredForegroundFlattener.isUniformOneBitMask(junkPad, width: w, height: h))
+        // A single ink sample -> informative.
+        var oneInk = Data(count: rb * h)
+        oneInk[rb * 2 + 1] = 0x10
+        #expect(!LayeredForegroundFlattener.isUniformOneBitMask(oneInk, width: w, height: h))
+        var oneHole = Data(repeating: 0xFF, count: rb * h)
+        oneHole[0] = 0x7F
+        #expect(!LayeredForegroundFlattener.isUniformOneBitMask(oneHole, width: w, height: h))
+        // Short buffer fails closed.
+        #expect(LayeredForegroundFlattener.isUniformOneBitMask(Data(count: 3), width: w, height: h))
+    }
+
+    private static func rgbaImage(width: Int, height: Int, pixel: (UInt8, UInt8, UInt8, UInt8),
+                                  alphaInfo: CGImageAlphaInfo) -> CGImage? {
+        var raw = Data(count: width * height * 4)
+        for i in 0..<(width * height) {
+            raw[i * 4] = pixel.0; raw[i * 4 + 1] = pixel.1; raw[i * 4 + 2] = pixel.2; raw[i * 4 + 3] = pixel.3
+        }
+        guard let provider = CGDataProvider(data: raw as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: alphaInfo.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false,
+                       intent: .defaultIntent)
+    }
+
+    @Test func renderRGBAFailsClosedOnSilentZeroAlphaDraw() throws {
+        let size = PixelSize(width: 16, height: 8)
+
+        // Opaque red source renders with alpha 255 and keeps its colour.
+        let opaque = try #require(Self.rgbaImage(width: 32, height: 16, pixel: (200, 30, 20, 255),
+                                                 alphaInfo: .noneSkipLast))
+        let ok = try #require(LayeredForegroundFlattener.renderRGBA(opaque, size: size))
+        #expect(ok.count == 16 * 8 * 4)
+        #expect(ok[0] == 200 && ok[1] == 30 && ok[2] == 20 && ok[3] == 255)
+
+        // Nothing drawn (fully transparent) -> nil, never [0,0,0] ink.
+        let transparent = try #require(Self.rgbaImage(width: 32, height: 16, pixel: (0, 0, 0, 0),
+                                                      alphaInfo: .premultipliedLast))
+        #expect(LayeredForegroundFlattener.renderRGBA(transparent, size: size) == nil)
+
+        // Partially drawn (alpha < 255) -> nil.
+        let partial = try #require(Self.rgbaImage(width: 32, height: 16, pixel: (100, 10, 10, 128),
+                                                  alphaInfo: .premultipliedLast))
+        #expect(LayeredForegroundFlattener.renderRGBA(partial, size: size) == nil)
+
+        // Lazy provider that silently delivers no bytes (simulated decode failure).
+        var callbacks = CGDataProviderSequentialCallbacks(
+            version: 0,
+            getBytes: { _, _, _ in 0 },
+            skipForward: { _, count in count },
+            rewind: { _ in },
+            releaseInfo: nil)
+        let lazyProvider = try #require(CGDataProvider(sequentialInfo: nil, callbacks: &callbacks))
+        if let lazy = CGImage(width: 32, height: 16, bitsPerComponent: 8, bitsPerPixel: 24,
+                              bytesPerRow: 32 * 3, space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                              provider: lazyProvider, decode: nil, shouldInterpolate: false,
+                              intent: .defaultIntent),
+           let rendered = LayeredForegroundFlattener.renderRGBA(lazy, size: size) {
+            // If CoreGraphics did paint something, it must at least be fully opaque;
+            // a zero-alpha silent failure can never come back as a raster.
+            #expect(LayeredForegroundFlattener.isFullyOpaqueRGBA(rendered))
+        }
+
+        #expect(!LayeredForegroundFlattener.isFullyOpaqueRGBA([]))
+        #expect(!LayeredForegroundFlattener.isFullyOpaqueRGBA([0, 0, 0, 255, 0, 0, 0, 254]))
+        #expect(LayeredForegroundFlattener.isFullyOpaqueRGBA([0, 0, 0, 255, 9, 9, 9, 255]))
     }
 }

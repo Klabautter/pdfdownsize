@@ -23,6 +23,13 @@ import PDFKit
 // accumulating PDFKit page caches. Pages with secondary images, `/Decode`
 // arrays, unaligned CTMs, or undecodable backgrounds fall back fail-closed to
 // full-page PDFKit QA with periodic `PDFDocument` resets to bound peak RSS.
+//
+// Fail-closed decode contract: an undecodable or uninformative 1-bit mask
+// (CoreGraphics' JBIG2 decoder returns an all-0xFF buffer on error), a mask
+// with zero or full ink coverage, or a foreground/background raster that
+// CoreGraphics did not fully draw (alpha != 255) all reject the page (KEEP).
+// Both QA paths decode the mask with the same CoreGraphics decoder, so they
+// cannot catch a bad mask decode themselves.
 
 /// A QA-verified foreground-flattening candidate for one resource.
 struct FlattenForegroundDescriptor: Hashable, Codable, Sendable {
@@ -786,7 +793,14 @@ enum LayeredForegroundFlattener {
 
     /// Single-draw RGBA bitmap extraction directly into `[UInt8]` (alpha = 255),
     /// eliminating the intermediate `ImageResampler.resize` + `rawBitmap` double draw.
-    private static func renderRGBA(_ image: CGImage, size: PixelSize) -> [UInt8]? {
+    ///
+    /// Fail-closed: the buffer starts fully transparent (`[0,0,0,0]`) and every
+    /// source we draw is opaque, so any pixel whose alpha is not 255 afterwards
+    /// means CoreGraphics silently skipped or partially drew the image (lazy
+    /// decode failure, provider short read, unsupported colour space). Such a
+    /// raster must never be sampled as `[0,0,0]` ink or self-validated in
+    /// layer-space QA, so the whole render returns `nil` (page stays KEEP).
+    static func renderRGBA(_ image: CGImage, size: PixelSize) -> [UInt8]? {
         let w = size.width, h = size.height
         guard w > 0, h > 0 else { return nil }
         var buffer = [UInt8](repeating: 0, count: w * h * 4)
@@ -802,7 +816,51 @@ enum LayeredForegroundFlattener {
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
-        return ok ? buffer : nil
+        guard ok, isFullyOpaqueRGBA(buffer) else { return nil }
+        return buffer
+    }
+
+    /// True when every alpha byte of a premultiplied-last RGBA buffer is 255.
+    static func isFullyOpaqueRGBA(_ rgba: [UInt8]) -> Bool {
+        guard !rgba.isEmpty, rgba.count % 4 == 0 else { return false }
+        return rgba.withUnsafeBufferPointer { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            var minAlpha: UInt8 = 255
+            var i = 3
+            let n = buf.count
+            while i < n {
+                minAlpha = min(minAlpha, base[i])
+                i &+= 4
+            }
+            return minAlpha == 255
+        }
+    }
+
+    /// True when a packed 1-bit mask carries no information inside its
+    /// `width × height` area: every sample is 0 or every sample is 1.
+    ///
+    /// CoreGraphics' JBIG2 decoder signals failure only on stderr
+    /// (e.g. "Invalid symbol ID in JBIG2 symbol dictionary") and still returns a
+    /// correctly sized, all-`0xFF` buffer from `CGPDFStreamCopyData`. Measured on
+    /// Byrne's Euclid p2/92/107/185/210/213 and Darwin p39/332/368. Depending on
+    /// `/Decode` that reads as "no ink" (flatten to `[0,0,0]`, self-validating QA)
+    /// or "all ink". A genuinely uniform mask has nothing worth flattening
+    /// either, so both cases fail closed.
+    static func isUniformOneBitMask(_ bits: Data, width: Int, height: Int) -> Bool {
+        let rowBytes = (width + 7) / 8
+        guard width > 0, height > 0, bits.count >= rowBytes * height else { return true }
+        let trailing = width & 7
+        let lastMask: UInt8 = trailing == 0 ? 0xFF : (UInt8(0xFF) << UInt8(8 - trailing))
+        return bits.withUnsafeBytes { raw -> Bool in
+            guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return true }
+            let first: UInt8 = (src[0] & 0x80) != 0 ? 0xFF : 0x00
+            for y in 0..<height {
+                let row = src + y * rowBytes
+                for b in 0..<(rowBytes - 1) where row[b] != first { return false }
+                if (row[rowBytes - 1] & lastMask) != (first & lastMask) { return false }
+            }
+            return true
+        }
     }
 
     private static func sampleInkColorWithGrid(foreground: PDFImageResource,
@@ -943,12 +1001,15 @@ enum LayeredForegroundFlattener {
 
         let inkCount = inkIndices.count
         let inkFraction = Double(fullInkPixels) / Double(max(maskWidth * maskHeight, 1))
-        if inkCount == 0 {
-            let empty = InkSample(components: comps, red: 0, green: 0, blue: 0,
-                                  inkFraction: 0, deltaEMedian: 0,
-                                  deltaEP95: 0, deltaEP99: 0,
-                                  chromaSpreadP95: 0, chromaSpreadP99: 0, chromaSpreadP998: 0)
-            return (empty, grid)
+        // Empty-/full-mask guard: zero detected ink used to yield a
+        // `[0,0,0]` sample with zero spread that passed `isMonochrome`, and
+        // layer-space QA then compared the page against itself (SSIM 1.0).
+        // Without ink there is no colour to measure; a fully-inked mask means
+        // the mask decode is not trustworthy. Both fail closed (KEEP).
+        guard inkCount > 0,
+              fullInkPixels > 0,
+              fullInkPixels < UInt64(maskWidth) * UInt64(maskHeight) else {
+            return nil
         }
 
         func histogramMedian(_ hist: [Int], total: Int) -> UInt8 {
@@ -1155,7 +1216,10 @@ enum LayeredForegroundFlattener {
               format == .raw else { return nil }
         let data = cfData as Data
         let expectedBytes = ((expectedWidth + 7) / 8) * expectedHeight
-        guard data.count == expectedBytes else { return nil }
+        guard data.count == expectedBytes,
+              !isUniformOneBitMask(data, width: expectedWidth, height: expectedHeight) else {
+            return nil
+        }
         return data
     }
 
