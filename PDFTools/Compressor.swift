@@ -1032,6 +1032,13 @@ struct Compressor {
     /// gemessen bis zu ein Viertel der Größe (statab +24 %).
     static let linearizationHeadroom = 0.8
 
+    /// Ab dieser Seitenzahl überspringt die automatische Linearisierungs-
+    /// Übernahme (`.preserveFromSource`) den zweiten Schreiblauf: Bei riesigen
+    /// getaggten Dokumenten (z. B. `statab` mit 940 Seiten / 955k Objekten)
+    /// sprengt Linearisierung die Objektströme (>100 MB) und kostet >24 s nur
+    /// für einen verworfenen Versuch. Explizites `.fastWebView` bleibt unberührt.
+    static let maxAutoLinearizePages = 200
+
     static func suggestedOutputName(for inputURL: URL?,
                                       mode: CompressionMode = .small) -> String {
         guard let inputURL else { return "\(String(localized: "Dokument"))_\(CompressionMode.small.filenameSuffix).pdf" }

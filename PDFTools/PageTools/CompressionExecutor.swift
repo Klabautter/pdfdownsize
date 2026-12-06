@@ -667,7 +667,8 @@ enum CompressionExecutor {
                     try write(linearize: false)
                     let source = Compressor.fileSize(of: URL(fileURLWithPath: document.sourcePath))
                     let plain = Compressor.fileSize(of: outputURL)
-                    if Double(plain) < Double(source) * Compressor.linearizationHeadroom {
+                    if activeDocument.pageCount <= Compressor.maxAutoLinearizePages,
+                       Double(plain) < Double(source) * Compressor.linearizationHeadroom {
                         let kept = outputURL.deletingLastPathComponent()
                             .appendingPathComponent("plain-\(UUID().uuidString).pdf")
                         try FileManager.default.moveItem(at: outputURL, to: kept)
