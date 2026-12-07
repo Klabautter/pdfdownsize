@@ -56,9 +56,52 @@ enum CompressionPipeline {
     /// in `PageScanAnalyzer` – kein zweiter Inventory-Durchlauf. Scheitert
     /// die Analyse, bleibt der Kontext leer: Alle Seitenregeln des
     /// Klassifikators überspringen sich dann selbst (Konservativität).
-    private static func pageAnalyses(document: PDFCoreDocument,
-                                     resources: [PDFImageResource]) -> [PageAnalysis] {
-        (try? PageScanAnalyzer.analyze(document: document, resources: resources)) ?? []
+    ///
+    /// Stage 4 (Z10): Je Seite holt `analyzePage` die Content-Bytes über die
+    /// Bridge (seriell hinter deren Sperre) und scannt sie dann in reinem
+    /// Swift. Die Seiten laufen deshalb über begrenzte Worker (`ParallelWork`,
+    /// Ergebnis in Seitenreihenfolge): Holen bleibt seriell, Scannen
+    /// überlappt. Gleiches Ergebnis wie `PageScanAnalyzer.analyze`; wirft eine
+    /// Seite, ist die Analyse wie bisher leer.
+    static func pageAnalyses(document: PDFCoreDocument,
+                             resources: [PDFImageResource]) -> [PageAnalysis] {
+        let pageCount = document.pageCount
+        guard pageCount > 1 else {
+            return (try? PageScanAnalyzer.analyze(document: document, resources: resources)) ?? []
+        }
+        var placementsByPage: [Int: [(resource: PDFImageResource,
+                                      placement: PDFImagePlacement)]] = [:]
+        for resource in resources {
+            for placement in resource.pageContentPlacements {
+                placementsByPage[placement.pageIndex, default: []]
+                    .append((resource, placement))
+            }
+        }
+        let byPage = placementsByPage
+        let workers = min(pageCount, max(1, HardwareBudgetProfile.current.maxImageWorkers))
+        // Seiten in Blöcken (je Worker ein Block pro Runde), damit nicht
+        // tausende Dispatch-Jobs entstehen.
+        let chunk = max(1, min(64, (pageCount + workers * 4 - 1) / (workers * 4)))
+        let chunks = (pageCount + chunk - 1) / chunk
+        let results: [[PageAnalysis]?] = ParallelWork.map(count: chunks, limit: workers) { c in
+            var out: [PageAnalysis] = []
+            let end = min(pageCount, (c + 1) * chunk)
+            out.reserveCapacity(end - c * chunk)
+            for pageIndex in (c * chunk)..<end {
+                guard let analysis = try? PageScanAnalyzer.analyzePage(
+                    document: document, pageIndex: pageIndex,
+                    placements: byPage[pageIndex] ?? []) else { return nil }
+                out.append(analysis)
+            }
+            return out
+        }
+        var analyses: [PageAnalysis] = []
+        analyses.reserveCapacity(pageCount)
+        for part in results {
+            guard let part else { return [] }
+            analyses.append(contentsOf: part)
+        }
+        return analyses
     }
 
     /// Identische Bildstreams VOR der Planung zusammenführen (2026-10-01).
@@ -107,7 +150,9 @@ enum CompressionPipeline {
             }
             let pixels = LibQPDFPixelSource(document: document)
             // EINE Seitenanalyse je Lauf – MRC-Provision und Planner teilen sie.
-            let analyses = pageAnalyses(document: document, resources: resources)
+            let analyses = SpeedTrace.measure("pipeline.pageAnalyses") {
+                pageAnalyses(document: document, resources: resources)
+            }
 
             // Fortschritt: Pixelarbeit (MRC + Kandidatensuche) bis 90 %, der
             // Executor füllt den Rest. Die Planung ist der teure Teil – ohne
@@ -254,5 +299,54 @@ enum CompressionPipeline {
                 fonts: fonts,
                 pageAnalyses: analyses)
         }
+    }
+}
+
+/// Stage 4 (Z10) – opt-in sub-phase timers for the untimed / coarse buckets
+/// (`pageAnalyses`, flattener phases, validator stages). Off by default: with
+/// `PDFTOOLS_SPEED_TRACE` unset every call is a single branch and no output is
+/// produced. With `PDFTOOLS_SPEED_TRACE=1` the accumulated milliseconds are
+/// printed to stderr as one JSON line at process exit (`--bench` runs), so the
+/// `--report` schema stays unchanged.
+enum SpeedTrace {
+    static let enabled: Bool = ProcessInfo.processInfo.environment["PDFTOOLS_SPEED_TRACE"] == "1"
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var values: [String: Double] = [:]
+    nonisolated(unsafe) private static var registered = false
+
+    static func add(_ key: String, ms: Double) {
+        guard enabled else { return }
+        lock.lock(); defer { lock.unlock() }
+        values[key, default: 0] += ms
+        if !registered {
+            registered = true
+            atexit { SpeedTrace.dump() }
+        }
+    }
+
+    /// Measures `body` under `key` when tracing is enabled; otherwise runs it unchanged.
+    @discardableResult
+    static func measure<T>(_ key: String, _ body: () throws -> T) rethrows -> T {
+        guard enabled else { return try body() }
+        let start = ContinuousClock.now
+        defer { add(key, ms: stageMs(since: start)) }
+        return try body()
+    }
+
+    /// Adds the time since `start` under `key`; always `true` so it can sit
+    /// inside a `guard` chain right after the step it measures.
+    @discardableResult
+    static func mark(_ key: String, since start: ContinuousClock.Instant) -> Bool {
+        if enabled { add(key, ms: stageMs(since: start)) }
+        return true
+    }
+
+    static func dump() {
+        lock.lock(); let snapshot = values; lock.unlock()
+        let body = snapshot.keys.sorted()
+            .map { "\"\($0)\": \(Int(snapshot[$0]!.rounded()))" }
+            .joined(separator: ", ")
+        FileHandle.standardError.write(Data("SPEEDTRACE {\(body)}\n".utf8))
     }
 }

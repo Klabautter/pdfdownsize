@@ -292,19 +292,45 @@ enum BracketedJPEGSearch {
             for (quality, result) in zip(missing, results) { ready[quality.bitPattern] = result }
         }
         let firstMid = (qLow + qHigh) / 2
+        // Stage 4 (Z4): Auch der Smart-Anker-Pfad (`preferMidpoint`) rechnet
+        // die Stufen voraus, die die Suche als Nächstes fragen KANN – je nach
+        // Ausgang der aktuellen Stufe genau eine davon. Die Ausdrücke sind
+        // dieselben wie in `run(policy:preferMidpoint:evaluate:)`, die Werte
+        // also bitgleich; jede Stufe ist eine reine Funktion ihrer Qualität.
+        // Welche Stufen die Suche abfragt und in welcher Reihenfolge, ändert
+        // sich dadurch nicht – nur, wann sie gerechnet werden. Freie Kerne
+        // vergibt `ParallelWork.Slots` (bei vielen Bildern: keine Spekulation).
+        let firstLowerMid = (qLow + firstMid) / 2
+        let searchStart = ContinuousClock.now
         let searched = run(policy: policy, preferMidpoint: preferMidpoint) { quality in
-            if !preferMidpoint, ready[quality.bitPattern] == nil {
-                if quality == qHigh {
-                    precompute([qHigh, qLow])
-                } else if quality == firstMid, (qHigh - qLow) > minimumInterval {
-                    // Erste Halbierung samt beider möglichen Folgestufen.
-                    precompute([firstMid, (qLow + firstMid) / 2, (firstMid + qHigh) / 2])
+            if ready[quality.bitPattern] == nil {
+                if !preferMidpoint {
+                    if quality == qHigh {
+                        precompute([qHigh, qLow])
+                    } else if quality == firstMid, (qHigh - qLow) > minimumInterval {
+                        // Erste Halbierung samt beider möglichen Folgestufen.
+                        precompute([firstMid, (qLow + firstMid) / 2, (firstMid + qHigh) / 2])
+                    }
+                } else if (qHigh - qLow) > minimumInterval {
+                    if quality == firstMid {
+                        // Anker hält → untere Halbierung; scheitert er → qHigh.
+                        precompute([firstMid, firstLowerMid, qHigh])
+                    } else if quality == firstLowerMid, (firstMid - qLow) > minimumInterval {
+                        // Hält sie → qLow; sonst die Mitte von [firstLowerMid, firstMid].
+                        precompute([firstLowerMid, qLow, (firstLowerMid + firstMid) / 2])
+                    } else if quality == qHigh {
+                        // Anker gescheitert: qHigh, danach Mitte von [firstMid, qHigh].
+                        precompute([qHigh, (firstMid + qHigh) / 2])
+                    }
                 }
             }
             if let known = ready[quality.bitPattern] { return known }
             return evaluateOne(quality)
         }
+        SpeedTrace.mark("ladder.searchCum", since: searchStart)
         guard useFastSearch else { return searched }
+        let finalizeStart = ContinuousClock.now
+        defer { SpeedTrace.mark("ladder.finalizeCum", since: finalizeStart) }
         // Gewinner mit vollem Trellis + Progressive kodieren und echt am Gate
         // prüfen. Scheitert ein knapper Grenzfall unter Trellis, nähern wir uns
         // gezielt in kleinen Schritten (+0,015, Mittelpunkt, qHigh) statt direkt
@@ -321,13 +347,34 @@ enum BracketedJPEGSearch {
         }
         let failedSearched = searched.filter { !$0.passed }
         var finalized: [JPEGSearchRung] = []
-        if let finalWinner = evaluateWithMode(bestFast.quality, .full) {
+        // Stage 4 (Z4): Die Finalstufen (bestFast, +0,015, Mitte, qHigh) stehen
+        // VOR dem ersten Encode fest – keine hängt vom Ergebnis einer anderen ab
+        // (`finalizeQualities`). Sind Kerne frei, laufen sie gleichzeitig; die
+        // Auswahl unten geht sie in DERSELBEN Reihenfolge durch und hört bei
+        // der ersten annehmbaren auf. Ergebnis und Rückgabeliste sind damit
+        // identisch mit dem seriellen Lauf; ohne freie Kerne bleibt es seriell.
+        var full: [UInt64: JPEGSearchRung?] = [:]
+        let finalQualities = finalizeQualities(bestFast: bestFast.quality, qHigh: qHigh)
+        if finalQualities.count > 1,
+           ParallelWork.Slots.tryReserve(finalQualities.count - 1) {
+            defer { ParallelWork.Slots.release(finalQualities.count - 1) }
+            let results = ParallelWork.map(count: finalQualities.count,
+                                           limit: finalQualities.count) {
+                evaluateWithMode(finalQualities[$0], .full)
+            }
+            for (quality, result) in zip(finalQualities, results) { full[quality.bitPattern] = result }
+        }
+        func evaluateFull(_ quality: Double) -> JPEGSearchRung? {
+            if let known = full[quality.bitPattern] { return known }
+            return evaluateWithMode(quality, .full)
+        }
+        if let finalWinner = evaluateFull(bestFast.quality) {
             finalized.append(finalWinner)
             if isAcceptable(finalWinner) { return failedSearched + finalized }
         }
         var probeQ = min(qHigh, bestFast.quality + 0.015)
         if probeQ > bestFast.quality + 0.001,
-           let step1 = evaluateWithMode(probeQ, .full) {
+           let step1 = evaluateFull(probeQ) {
             finalized.append(step1)
             if isAcceptable(step1) { return failedSearched + finalized }
         }
@@ -336,16 +383,35 @@ enum BracketedJPEGSearch {
         // LSUN-Church regression), even though it passes the anchor itself.
         let midQ = (probeQ + qHigh) / 2
         if midQ > probeQ + 0.005, midQ < qHigh - 0.005,
-           let step2 = evaluateWithMode(midQ, .full) {
+           let step2 = evaluateFull(midQ) {
             finalized.append(step2)
             if isAcceptable(step2) { return failedSearched + finalized }
             probeQ = midQ
         }
         if qHigh > probeQ + 0.001,
-           let top = evaluateWithMode(qHigh, .full) {
+           let top = evaluateFull(qHigh) {
             finalized.append(top)
         }
         return failedSearched + finalized
+    }
+
+    /// Stage 4 (Z4) – die Qualitäten, die die Finalisierung höchstens fragt,
+    /// in ihrer Reihenfolge: bestFast, +0,015 (bis qHigh), die Mitte bis qHigh
+    /// und qHigh selbst. Dieselben Bedingungen und Ausdrücke wie die serielle
+    /// Kette in `run(reference:…)`: Ob die Mittelstufe gerechnet wurde, ändert
+    /// die qHigh-Bedingung nicht (die Mitte liegt mindestens 0,005 unter qHigh).
+    static func finalizeQualities(bestFast: Double, qHigh: Double) -> [Double] {
+        var qualities = [bestFast]
+        let probeQ = min(qHigh, bestFast + 0.015)
+        if probeQ > bestFast + 0.001 { qualities.append(probeQ) }
+        let midQ = (probeQ + qHigh) / 2
+        var lastProbe = probeQ
+        if midQ > probeQ + 0.005, midQ < qHigh - 0.005 {
+            qualities.append(midQ)
+            lastProbe = midQ
+        }
+        if qHigh > lastProbe + 0.001 { qualities.append(qHigh) }
+        return qualities
     }
 
     /// Smart-Anker (Vertrag 2026-09-29): Jede Stufe muss bei normaler
@@ -629,7 +695,9 @@ enum CandidateGenerator {
                 || entry.candidate.metrics.encodedBytes < resource.encodedByteCount
         }
         if !hasVerifiedFlattenedFG {
+            let runStart = ContinuousClock.now
             session.run(classifierPolicy: classifierPolicy)
+            SpeedTrace.mark("gen.sessionRunCum", since: runStart)
         }
         // V2-7 (§13) – QA-geprüfte MRC-Seitenbündel der Seite: Sie
         // konkurrieren im Set des DOMINANTEN RASTERBILDES mit dessen
@@ -713,6 +781,11 @@ enum CandidateGenerator {
         /// Masterplan C4: vor jeder Leiterstufe geprüft. Ein abgebrochenes
         /// Set ist unvollständig – der Planner verwirft es und wirft.
         var isCancelled: (@Sendable () -> Bool)?
+        /// Stage 4 (Z4): the KEEP repack barrier (`repackBarrier`, a lossless
+        /// JPEG repack or Flate-best pass over the whole original stream),
+        /// computed on a spare core while the ladder runs. Pure function of
+        /// the resource; `finalize` reads it only where it computed it before.
+        var speculativeRepackBarrier: SpeculativeValue<Int>?
         var cancelled: Bool { isCancelled?() ?? false }
         /// Masterplan C3: Beginn der Arbeit an diesem Bild (Zeitbudget).
         let startedAt = ContinuousClock.now
@@ -1062,7 +1135,10 @@ enum CandidateGenerator {
             // Handy-Scans mit 160–170 DPI) und für Klein + Smart erkennen,
             // damit H1 MRC im DPI-Budget freigibt; Smart senkt für JPEG-Scans
             // zusätzlich auf `smartDocumentScanDPI` (150 DPI).
-            if isPaperScan() {
+            let paperStart = ContinuousClock.now
+            let paperScan = isPaperScan()
+            SpeedTrace.mark("gen.isPaperScanCum", since: paperStart)
+            if paperScan {
                 isDocumentScan = true
                 if QualityGatePreset(ssimThreshold: options.ssimThreshold) == .smart,
                    resource.terminalFilter == .dct {
@@ -1120,14 +1196,23 @@ enum CandidateGenerator {
                 return
             }
 
+            // Stage 4 (Z4): Ab hier entsteht praktisch immer ein Kandidat, und
+            // `finalize` bewertet KEEP dann mit der Repack-Barriere – einem
+            // vollen, single-threaded Durchlauf über den Originalstream
+            // (modis: 83-MP-JPEG, ~2,4 s). Mit freiem Kern läuft sie jetzt
+            // parallel zur Leiter; ohne freien Kern bleibt alles seriell.
+            startSpeculativeRepackBarrier()
+
             // 4. Pixel besorgen (Zielraster – derselbe Aufruf wie die Legacy-
             //    Planung, damit JPX-cp_reduce deterministisch übereinstimmt).
             //    Über den Raster-Cache: die Dekodierung dient allen Stufen
             //    der Leiter (V2-Maps-Perf).
+            let decodeStart = ContinuousClock.now
             guard let targetImage = decodedRaster(for: plannedTarget) else {
                 finishStructural(.decodeFailed)
                 return
             }
+            SpeedTrace.mark("gen.targetDecodeCum", since: decodeStart)
 
             // 4.5 „Nahezu bilevel“ – exakte Zweiwertigkeit nach dem Dekodieren.
             if bilevelKind == .nearBilevel,
@@ -1150,10 +1235,12 @@ enum CandidateGenerator {
                 return
             }
 
+            let pathsStart = ContinuousClock.now
             runContentPaths(classifierPolicy: classifierPolicy,
                             target: plannedTarget,
                             targetImage: targetImage,
                             resize: resize)
+            SpeedTrace.mark("gen.contentPathsCum", since: pathsStart)
             addSixteenBitNativeCandidate(target: plannedTarget)
         }
 
@@ -1605,6 +1692,8 @@ enum CandidateGenerator {
             let profile = kind == .cmykToSRGB ? pixels.cmykGateColorSpace(for: resource) : nil
             if kind == .cmykToSRGB, profile == nil { return false }
             let view = SmartImageLever.viewSize(for: resource)
+            let workingStart = ContinuousClock.now
+            defer { SpeedTrace.mark("gen.smartLeverTotalCum", since: start) }
             guard CompressionPlanner.canDecode(resource, target: view, pixels: pixels),
                   let working = SmartImageLever.workingImage(
                     resource: resource, target: target, variant: variant,
@@ -1621,22 +1710,46 @@ enum CandidateGenerator {
             // s2-speed-q: zuerst eine Stufe UNTER der kalibrierten Qualität
             // (nur mit Reserve über allen Gates), dann die kalibrierte, bei
             // verfehltem Gate eine Stufe höher (`SmartImageLever.qualitySteps`).
+            SpeedTrace.mark("gen.smartLeverWorkingCum", since: workingStart)
             let qualities = SmartImageLever.qualitySteps(for: kind, options: options)
             var accepted: (quality: Double, data: Data, outcome: SmartImageLever.GateOutcome)?
+            // Stage 4 (Z4): Encode + gate of every step is a pure function of
+            // its quality. With spare cores all steps run at once; the loop
+            // below still walks them in order with the same breaks, traces and
+            // first-accepted rule, so the chosen step and its bytes are those
+            // of the serial run.
+            let keepSourceValues = LibQPDFPixelSource.keepsSourceValues(resource)
+            let gateClass = QualityGateClass(contentClass: contentClass)
+            let originalLimit = originalBytes
+            let evaluateStep: @Sendable (Double) -> (data: Data?, outcome: SmartImageLever.GateOutcome?) = {
+                quality in
+                guard let data = SmartImageLever.encode(working, quality: quality,
+                                                        variant: variant) else { return (nil, nil) }
+                guard originalLimit < 0 || data.count < originalLimit else { return (data, nil) }
+                return (data, SmartImageLever.gate(
+                    referenceView: referenceView, candidateJPEG: data,
+                    keepSourceValues: keepSourceValues, gateClass: gateClass, kind: kind))
+            }
+            var precomputedSteps: [UInt64: (data: Data?, outcome: SmartImageLever.GateOutcome?)] = [:]
+            if qualities.count > 1, ParallelWork.Slots.tryReserve(qualities.count - 1) {
+                defer { ParallelWork.Slots.release(qualities.count - 1) }
+                let results = ParallelWork.map(count: qualities.count, limit: qualities.count) {
+                    evaluateStep(qualities[$0])
+                }
+                for (quality, result) in zip(qualities, results) {
+                    precomputedSteps[quality.bitPattern] = result
+                }
+            }
             for quality in qualities where accepted == nil {
                 let isProbe = quality < kind.quality
-                guard let data = SmartImageLever.encode(working, quality: quality,
-                                                        variant: variant) else { break }
+                let step = precomputedSteps[quality.bitPattern] ?? evaluateStep(quality)
+                guard let data = step.data else { break }
                 guard originalBytes < 0 || data.count < originalBytes else {
                     traceSmartLever(kind: kind.rawValue, target: target, bytes: data.count,
                                     outcome: nil, note: String(format: "never-grow q%.2f", quality))
                     break
                 }
-                guard let outcome = SmartImageLever.gate(
-                        referenceView: referenceView, candidateJPEG: data,
-                        keepSourceValues: LibQPDFPixelSource.keepsSourceValues(resource),
-                        gateClass: QualityGateClass(contentClass: contentClass),
-                        kind: kind) else { break }
+                guard let outcome = step.outcome else { break }
                 let probeHeld = !isProbe || SmartImageLever.probeHasMargin(outcome, kind: kind)
                 traceSmartLever(kind: kind.rawValue, target: target, bytes: data.count,
                                 outcome: outcome,
@@ -2744,6 +2857,20 @@ enum CandidateGenerator {
 
         // MARK: Abschluss
 
+        /// Starts `repackBarrier` on a spare core when it is expensive enough to
+        /// matter (DCT or Flate originals of at least `speculativeRepackMinimumBytes`).
+        mutating func startSpeculativeRepackBarrier() {
+            guard speculativeRepackBarrier == nil,
+                  originalBytes >= CandidateGenerator.speculativeRepackMinimumBytes,
+                  resource.unknownFilters.isEmpty,
+                  resource.filters == [.dct] || resource.filters == [.flate] else { return }
+            let resource = resource
+            let pixels = pixels
+            speculativeRepackBarrier = SpeculativeValue.startIfSpareCore {
+                CompressionPlanner.repackBarrier(resource: resource, pixels: pixels)
+            }
+        }
+
         func finalize() -> Generated {
             // V2-Maps-Perf – Abschluss der Ressource: alle Raster-Cache-
             // Einträge dieser Ressource freigeben (RAII; die entnommenen
@@ -2766,8 +2893,13 @@ enum CandidateGenerator {
                           if case .jpegRepack = $0.candidate.kind { return true }
                           return false
                       }) else { return max(0, originalBytes) }
+                if let speculative = speculativeRepackBarrier { return speculative.value() }
                 return CompressionPlanner.repackBarrier(resource: resource, pixels: pixels)
             }()
+            // Not needed (no competing candidate): do not wait for it. Its
+            // spare-core slot is handed back now; the pure computation ends on
+            // its own and its result is dropped.
+            speculativeRepackBarrier?.abandon()
             let keepCandidate = CompressionCandidate(
                 id: keepID,
                 objectID: objectID,
@@ -2804,6 +2936,10 @@ enum CandidateGenerator {
                              documentScan: isDocumentScan)
         }
     }
+
+    /// Stage 4 (Z4): below this original size the repack barrier is cheap and
+    /// runs inline as before.
+    static let speculativeRepackMinimumBytes = 1 << 20
 
     // MARK: Auflösungsleiter (§9.4)
 
@@ -3038,3 +3174,51 @@ extension CandidateGenerator {
 }
 
 
+
+
+/// Stage 4 (Z4) – a pure computation started on a spare core
+/// (`ParallelWork.Slots`) whose result may or may not be needed. `value()`
+/// waits for it. `abandon()` drops it without waiting and hands the reserved
+/// slot back immediately (cancellation accounting: `Slots.current` returns
+/// to 0 as soon as the owning job ends, as before); after `value()` it is a
+/// no-op.
+final class SpeculativeValue<T: Sendable>: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var result: T?
+    private var holdsSlot = true
+
+    private init() {}
+
+    /// nil when no spare core is free; the caller then computes inline.
+    static func startIfSpareCore(_ body: @escaping @Sendable () -> T) -> SpeculativeValue<T>? {
+        guard ParallelWork.Slots.tryReserve(1) else { return nil }
+        let job = SpeculativeValue<T>()
+        DispatchQueue(label: "pdftools.speculative", qos: .userInitiated).async {
+            let value = autoreleasepool { body() }
+            job.lock.lock()
+            job.result = value
+            job.releaseSlotLocked()
+            job.lock.unlock()
+            job.done.signal()
+        }
+        return job
+    }
+
+    private func releaseSlotLocked() {
+        if holdsSlot {
+            holdsSlot = false
+            ParallelWork.Slots.release(1)
+        }
+    }
+
+    func value() -> T {
+        done.wait(); done.signal()
+        lock.lock(); defer { lock.unlock() }
+        return result!
+    }
+
+    func abandon() {
+        lock.lock(); releaseSlotLocked(); lock.unlock()
+    }
+}
