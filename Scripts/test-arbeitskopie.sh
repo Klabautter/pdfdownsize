@@ -40,6 +40,9 @@ mkdir -p "$KORPUS"
 for ordner in PDF_Tools-Testcorpus PDF_Corpus_System; do
     [ -d "$QUELLE/$ordner" ] && rsync -a --delete --delete-excluded --exclude '.DS_Store' --exclude '.venv' "$QUELLE/$ordner/" "$KORPUS/$ordner/"
 done
+if [ -d "$KORPUS/PDF_Corpus_System/Compression_Benchmark/Smoke_30" ] && [ ! -e "$KORPUS/Smoke_30" ]; then
+    ln -sfn "$KORPUS/PDF_Corpus_System/Compression_Benchmark/Smoke_30" "$KORPUS/Smoke_30"
+fi
 
 umbiegen() {
     local link ziel offen=0

@@ -366,12 +366,12 @@ enum LayeredForegroundFlattener {
         guard options.featureFlags.mrc, options.featureFlags.candidateEngine else {
             return []
         }
-        // This calibrated policy is Smart-only.
+        // This calibrated policy runs in Smart and Small (so Klein stays <= Smart).
         // Quality promises (near-)lossless output; Custom follows fixed user settings.
         guard case .adaptive = options.image.qualityPolicy,
               !options.image.forceGrayscale else { return [] }
         let preset = QualityGatePreset(ssimThreshold: options.image.ssimThreshold)
-        guard preset == .smart else { return [] }
+        guard preset == .smart || preset == .small else { return [] }
 
         var candidatePages = SpeedTrace.measure("flatten.eligible") {
             eligiblePages(resources: resources, pageAnalyses: pageAnalyses, inputURL: inputURL)
