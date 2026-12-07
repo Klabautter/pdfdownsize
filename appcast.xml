@@ -5,16 +5,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <title>PDFdownsize</title>
     <link>https://github.com/Klabautter/pdfdownsize</link>
     <item>
-      <title>Version 1.2.0</title>
-      <pubDate>Sun, 22 Nov 2026 17:02:28 +0000</pubDate>
-      <sparkle:version>12</sparkle:version>
-      <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
+      <title>Version 1.3.0</title>
+      <pubDate>Mon, 07 Dec 2026 18:25:40 +0000</pubDate>
+      <sparkle:version>13</sparkle:version>
+      <sparkle:shortVersionString>1.3.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Faster scan, photo, and MRC compression via Accelerate/SIMD and libdeflate, plus seamless document handoff across Compress, Organize, OCR, and Convert.]]></description>
-      <enclosure url="https://github.com/Klabautter/pdfdownsize/releases/download/v1.2.0/PDFdownsize-1.2.0.zip" sparkle:edSignature="6X1Jq/OhfDbVFxpPHckpcyFoqpdkT7/hDT/Apy1pjP6iD2S/91kLurc3nybtjdRtnoQeiPuUuy1ARGIZI71iDg==" length="9044803" type="application/octet-stream"></enclosure>
+      <description><![CDATA[Major compression engine upgrade: up to 1.7× smaller Smart PDFs across scans, CMYK/vector documents, and papers, with lower peak memory and faster large-document writing.]]></description>
+      <enclosure url="https://github.com/Klabautter/pdfdownsize/releases/download/v1.3.0/PDFdownsize-1.3.0.zip" sparkle:edSignature="PRybYouHqSimuoPamovMNagk+L33wcKMKHg4q1ROs3xLa4p2qaU6mKzg1y+ascy28gLVHao9HiOAhARc0marDA==" length="9405328" type="application/octet-stream"></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: ysw/mGZz/AWJO21atUC0CJ1/r5kShZkynWRXockqwoBHc+k5kgY62qksbveYW2NnEO5LUID9seBnGdb9csuxAg==
-length: 1282
+edSignature: RrhGEBOlpZrwC1JAGNtaBeNu6Hu7ESmFIzQG086m+rBbE3j9rOdnNN4huLk98HMVQtMnKX6dbBztNb42gHlqCw==
+length: 1302
 -->
