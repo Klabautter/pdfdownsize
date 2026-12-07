@@ -158,6 +158,18 @@ enum LayeredForegroundFlattener {
         /// True when the page has only aligned FG + BG layers with no secondary
         /// images or `/Decode` arrays, allowing direct layer-space composite QA.
         let canUseLayerSpaceQA: Bool
+        /// True when the 1-bit mask stream uses `/JBIG2Decode`. Malformed JBIG2
+        /// streams can stall CoreGraphics' `JBIG2Stream` indefinitely, so they
+        /// are pre-screened in an isolated `--probe check-masks` helper process.
+        let isJBIG2: Bool
+    }
+
+    struct MaskProbeTarget: Codable, Sendable {
+        let pageIndex: Int
+        let resourceName: String
+        let isExplicitMask: Bool
+        let width: Int
+        let height: Int
     }
 
     struct InkSample: Sendable {
@@ -309,7 +321,8 @@ enum LayeredForegroundFlattener {
                         maskHeight: meta.height,
                         isExplicitMask: meta.isExplicitMask,
                         inkBit: meta.inkBit,
-                        canUseLayerSpaceQA: item.canUseLayerSpaceQA))
+                        canUseLayerSpaceQA: item.canUseLayerSpaceQA,
+                        isJBIG2: meta.isJBIG2))
                 }
             }
             offset = batchEnd
@@ -360,11 +373,38 @@ enum LayeredForegroundFlattener {
         let preset = QualityGatePreset(ssimThreshold: options.image.ssimThreshold)
         guard preset == .smart else { return [] }
 
-        let pages = SpeedTrace.measure("flatten.eligible") {
+        var candidatePages = SpeedTrace.measure("flatten.eligible") {
             eligiblePages(resources: resources, pageAnalyses: pageAnalyses, inputURL: inputURL)
         }
-        guard !pages.isEmpty else { return [] }
+        guard !candidatePages.isEmpty else { return [] }
         if let isCancelled, isCancelled() { throw CancellationError() }
+
+        // Masterplan N16: Corrupted/fuzzed JBIG2 masks (e.g. hang-3921.pdf) can
+        // stall CoreGraphics' JBIG2Stream::readGenericBitmap indefinitely inside
+        // CGPDFStreamCopyData. Pre-screen JBIG2 masks in a bounded, killable
+        // helper process; fail closed on any stall/crash so the main process
+        // never hangs or leaks stuck threads.
+        let jbig2Targets = candidatePages.filter(\.isJBIG2).map {
+            MaskProbeTarget(pageIndex: $0.pageIndex, resourceName: $0.resourceName,
+                            isExplicitMask: $0.isExplicitMask,
+                            width: $0.maskWidth, height: $0.maskHeight)
+        }
+        if !jbig2Targets.isEmpty {
+            let probeResult = SpeedTrace.measure("flatten.jbig2Probe") {
+                FrameworkProbe.checkJBIG2Masks(in: inputURL, targets: jbig2Targets,
+                                               isCancelled: isCancelled)
+            }
+            switch probeResult {
+            case .success(let safePages):
+                candidatePages.removeAll { $0.isJBIG2 && !safePages.contains($0.pageIndex) }
+            case .failure(.cancelled):
+                throw CancellationError()
+            case .failure:
+                candidatePages.removeAll(where: \.isJBIG2)
+            }
+            guard !candidatePages.isEmpty else { return [] }
+        }
+        let pages = candidatePages
 
         // Phase 2 (parallel): workers claim pages from a shared cursor in page
         // order and reopen CGPDFDocument every `documentResetInterval` pages to
@@ -1560,6 +1600,76 @@ enum LayeredForegroundFlattener {
         let height: Int
         let isExplicitMask: Bool
         let inkBit: UInt8
+        let isJBIG2: Bool
+    }
+
+    /// Runs inside the isolated `--probe check-masks` helper process. Decodes
+    /// each JBIG2 1-bit mask with per-page `B`/`E` progress notifications so
+    /// `FrameworkProbe` can terminate the helper if CoreGraphics stalls.
+    static func probeJBIG2Masks(inputURL: URL,
+                                targets: [MaskProbeTarget],
+                                onPage: @escaping PDFSemanticSnapshot.PageProgress) -> [Int] {
+        guard !targets.isEmpty else { return [] }
+        let workers = min(HardwareBudgetProfile.current.flattenerWorkers, targets.count)
+        let cursor = WorkCursor(count: targets.count)
+        let perWorker: [[Int]] = ParallelWork.map(count: workers, limit: workers) { _ in
+            var okPages: [Int] = []
+            var exhausted = false
+            while !exhausted {
+                guard let first = cursor.next() else { break }
+                autoreleasepool {
+                    let cgDoc = CGPDFDocument(inputURL as CFURL)
+                    var idx: Int? = first
+                    var processed = 0
+                    while let i = idx {
+                        processed += 1
+                        defer {
+                            if processed >= documentResetInterval {
+                                idx = nil
+                            } else {
+                                idx = cursor.next()
+                                if idx == nil { exhausted = true }
+                            }
+                        }
+                        guard let cgDoc else { continue }
+                        let t = targets[i]
+                        onPage(true, t.pageIndex)
+                        let decoded = autoreleasepool { () -> Bool in
+                            guard let cgPage = cgDoc.page(at: t.pageIndex + 1) else { return false }
+                            return copyDecodedOneBitMaskBytes(
+                                page: cgPage,
+                                resourceName: t.resourceName,
+                                isExplicitMask: t.isExplicitMask,
+                                expectedWidth: t.width,
+                                expectedHeight: t.height) != nil
+                        }
+                        onPage(false, t.pageIndex)
+                        if decoded { okPages.append(t.pageIndex) }
+                    }
+                }
+            }
+            return okPages
+        }
+        return perWorker.flatMap { $0 }.sorted()
+    }
+
+    private static func maskUsesJBIG2(_ dict: CGPDFDictionaryRef) -> Bool {
+        var namePtr: UnsafePointer<CChar>?
+        if CGPDFDictionaryGetName(dict, "Filter", &namePtr), let namePtr {
+            return String(cString: namePtr) == "JBIG2Decode"
+        }
+        var filterArr: CGPDFArrayRef?
+        if CGPDFDictionaryGetArray(dict, "Filter", &filterArr), let filterArr {
+            let count = CGPDFArrayGetCount(filterArr)
+            for i in 0..<count {
+                var itemPtr: UnsafePointer<CChar>?
+                if CGPDFArrayGetName(filterArr, i, &itemPtr), let itemPtr,
+                   String(cString: itemPtr) == "JBIG2Decode" {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// Inspects the foreground XObject dictionary on `page` via CoreGraphics
@@ -1629,7 +1739,8 @@ enum LayeredForegroundFlattener {
         }
 
         return MaskMeta(width: Int(width), height: Int(height),
-                        isExplicitMask: isExplicitMask, inkBit: inkBit)
+                        isExplicitMask: isExplicitMask, inkBit: inkBit,
+                        isJBIG2: maskUsesJBIG2(md))
     }
 
     /// Uses CoreGraphics' native `CGPDFStreamCopyData` to decode the 1-bit mask

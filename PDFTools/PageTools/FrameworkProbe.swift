@@ -132,6 +132,36 @@ enum FrameworkProbe {
             }
     }
 
+    /// Zeitlimit je JBIG2-Maskenseite im Hilfsprozess (normale Maske: 5–50 ms;
+    /// kaputte JBIG2-Bomben wie hang-3921.pdf hängen in CoreGraphics endlos).
+    static let maskDecodeTimeout: Double = 8
+
+    /// Prüft JBIG2-1-Bit-Masken im isolierten Hilfsprozess (`--probe check-masks`)
+    /// und liefert die sauber dekodierbaren 0-basierten Seitenindizes.
+    static func checkJBIG2Masks(in url: URL,
+                                targets: [LayeredForegroundFlattener.MaskProbeTarget],
+                                isCancelled: (@Sendable () -> Bool)? = nil) -> Result<Set<Int>, Failure> {
+        guard !targets.isEmpty else { return .success([]) }
+        let readable = readableForHelper(url)
+        defer { readable.cleanup() }
+        let specURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdfdownsize-maskspec-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: specURL) }
+        do {
+            try JSONEncoder().encode(targets).write(to: specURL, options: .atomic)
+        } catch {
+            return .failure(.launchFailed("Maskenliste nicht schreibbar"))
+        }
+        return run(["check-masks", readable.url.path, specURL.path],
+                   pageTimeout: maskDecodeTimeout,
+                   isCancelled: isCancelled)
+            .flatMap { data in
+                guard let pages = try? JSONDecoder().decode([Int].self, from: data)
+                else { return .failure(.noResult) }
+                return .success(Set(pages))
+            }
+    }
+
     // MARK: Prozess
 
     /// Zustand, den der Lese-Handler der Standardausgabe und die Warteschleife teilen.

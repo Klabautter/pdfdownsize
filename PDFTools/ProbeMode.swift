@@ -92,6 +92,17 @@ enum ProbeMode {
                 onPage: pageProgress)
             else { return FrameworkProbe.ExitCode.unreadable }
             return write(stored, to: arguments[4])
+        case "check-masks":
+            guard arguments.count == 4,
+                  let specData = try? Data(contentsOf: URL(fileURLWithPath: arguments[2])),
+                  let targets = try? JSONDecoder().decode(
+                    [LayeredForegroundFlattener.MaskProbeTarget].self, from: specData)
+            else { return FrameworkProbe.ExitCode.usage }
+            let okPages = LayeredForegroundFlattener.probeJBIG2Masks(
+                inputURL: URL(fileURLWithPath: arguments[1]),
+                targets: targets,
+                onPage: pageProgress)
+            return write(okPages, to: arguments[3])
         default:
             return FrameworkProbe.ExitCode.usage
         }
