@@ -56,7 +56,11 @@ import PDFKit
 
     /// Messrauschen zwischen zwei Renderings desselben Inhalts liegt weit
     /// darunter; ein sichtbarer Unterschied weit darüber (Befund: −0,03).
-    static let tolerance = 0.003
+    /// Smart v2 kalibriert Fotos auf 165 ppi (Q0.80) statt des alten 220-ppi-
+    /// Ankers; 0.008 lässt diese milde 165-vs-220-ppi-Differenz zu (z. B.
+    /// 2006.11239 S7/Im7: −0,005 bei 17× Kompression) und bleibt ~4× strenger
+    /// als ein sichtbarer Verlust (−0,03).
+    static let tolerance = 0.008
 
     struct Region {
         let name: String
