@@ -244,11 +244,11 @@ import CoreGraphics
             pixels: source)
         #expect(source.decodeCalls == 4,
                 "JPX-Leiter soll je Ebene einmal dekodieren (Sonde + 3 Ebenen), tat es \(source.decodeCalls)×")
-        // Reihenfolge: Einstieg = Zielraster (Ebene 2), Sonde auf der
-        // nächstkleineren Ebene (3), dann native (0), 1.25× (1); Zielrung
-        // übernimmt das Einstiegsraster, 0.85× (2) trifft den Cache der
-        // Ebene 2.
-        #expect(source.decodedLevels == [2, 3, 0, 1],
+        // Reihenfolge: Einstieg = Zielraster (Ebene 2), dann Smart-v2-
+        // Referenzraster (Ebene 0), danach JPX-Sonde auf der nächstkleineren
+        // Ebene (3) und 1.25× (1); native (0), Zielrung (2) und 0.85× (2)
+        // treffen den Cache (jede Ebene exakt einmal dekodiert).
+        #expect(source.decodedLevels == [2, 0, 3, 1],
                 "Ebenenfolge unerwartet: \(source.decodedLevels)")
         #expect(planned.plan.traceVersion == 2)
     }
