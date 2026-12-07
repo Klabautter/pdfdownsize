@@ -1996,6 +1996,17 @@ extension PDFCoreDocument {
         return Int(calls)
     }
 
+    /// Sample-exact Flate predictor/palette optimization; CMYK is excluded in C++.
+    func optimizeFlateImagesLosslessly() throws -> (images: Int, savedBytes: Int) {
+        gate.lock(); defer { gate.unlock() }
+        var images: Int32 = 0
+        var saved: Int64 = 0
+        guard pdfcore_optimize_flate_images_losslessly(handle, &images, &saved) == PDFCORE_OK.rawValue else {
+            throw PDFCoreError.internalError
+        }
+        return (Int(images), Int(saved))
+    }
+
     /// Content-Streams kompaktieren (Seiten-/Contents + Form-XObjects):
     /// Whitespace-Minimum, wertexakte Zahlen, leere `q Q`-Paare. Verlustfrei
     /// per Whitelist im C-Kern; ohne Vorteil oder Fehlform bleibt der Stream
@@ -2013,6 +2024,7 @@ extension PDFCoreDocument {
     /// Smart/Klein – Qualität ruft stets mit `false` auf.
     func minifyContentStreams(writerTakesEncoded: Bool = false,
                               quantizeVectors: Bool = false,
+                              packOnly: Bool = false,
                               isCancelled: (@Sendable () -> Bool)? = nil) throws -> (streams: Int, savedBytes: Int) {
         gate.lock(); defer { gate.unlock() }
         var streams: Int32 = 0
@@ -2025,7 +2037,16 @@ extension PDFCoreDocument {
             }
             let box = CancelBox(isCancelled)
             rc = withExtendedLifetime(box) {
-                pdfcore_minify_content_streams_v2(
+                let continuation: @convention(c) (UnsafeMutableRawPointer?) -> Int32 = { ctx in
+                    guard let ctx else { return 1 }
+                    let b = Unmanaged<CancelBox>.fromOpaque(ctx).takeUnretainedValue()
+                    return b.check() ? 0 : 1
+                }
+                if packOnly {
+                    return pdfcore_pack_content_streams_losslessly(handle, continuation,
+                        Unmanaged.passUnretained(box).toOpaque(), &streams, &saved)
+                }
+                return pdfcore_minify_content_streams_v2(
                     handle, writerTakesEncoded ? 1 : 0, quantizeVectors ? 1 : 0,
                     { ctx in
                         guard let ctx else { return 1 }
@@ -2035,6 +2056,8 @@ extension PDFCoreDocument {
                     Unmanaged.passUnretained(box).toOpaque(),
                     &streams, &saved)
             }
+        } else if packOnly {
+            rc = pdfcore_pack_content_streams_losslessly(handle, nil, nil, &streams, &saved)
         } else {
             rc = pdfcore_minify_content_streams_v2(
                 handle, writerTakesEncoded ? 1 : 0, quantizeVectors ? 1 : 0,

@@ -1327,6 +1327,15 @@ int pdfcore_append_page_content(pdfcore_document_t *doc,
                                 const char *const *contents,
                                 int count);
 
+/** Exact decoded-byte content repack; bounded level-10 pool, never-grow. */
+int pdfcore_pack_content_streams_losslessly(
+    pdfcore_document_t *doc, int (*should_continue)(void *context), void *context,
+    int *streamsPacked, long long *bytesSaved);
+
+/** Exact sample-preserving Flate image repack. CMYK is never changed. */
+int pdfcore_optimize_flate_images_losslessly(
+    pdfcore_document_t *doc, int *imagesOptimized, long long *bytesSaved);
+
 #ifdef __cplusplus
 }
 #endif

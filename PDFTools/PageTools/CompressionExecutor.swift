@@ -598,10 +598,21 @@ enum CompressionExecutor {
                 try pass("minify", fallback: (streams: 0, savedBytes: 0)) {
                     // Paket B: Nur der Single-Write ohne Linearisierung
                     // übernimmt vorab kodierte Inhaltsstreams unverändert.
-                    try activeDocument.minifyContentStreams(
+                    let minified = try activeDocument.minifyContentStreams(
                         writerTakesEncoded: singleWrite && plan.linearizationPolicy == .none,
                         quantizeVectors: quantizeVectors,
                         isCancelled: isCancelled)
+                    // preserveFromSource deliberately skips linearization above
+                    // 200 pages. Preserve the existing level-6 quantizer choices,
+                    // then pack EXACT decoded bytes with the level-10 pool.
+                    if singleWrite && plan.linearizationPolicy == .preserveFromSource
+                        && activeDocument.pageCount > Compressor.maxAutoLinearizePages {
+                        let packed = try activeDocument.minifyContentStreams(
+                            writerTakesEncoded: true, packOnly: true, isCancelled: isCancelled)
+                        return (streams: minified.streams + packed.streams,
+                                savedBytes: minified.savedBytes + packed.savedBytes)
+                    }
+                    return minified
                 }
             }
             minifiedStreams = stats.streams

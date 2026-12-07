@@ -229,6 +229,36 @@ import PDFKit
                 == PDFSemanticSnapshot.fingerprint(source))
     }
 
+    @Test(.hangGuard) func rejectedMinificationStillPacksOriginalInSingleWrite() throws {
+        let content = String(repeating: "1.2.3 m % rejected syntax, keep original bytes exactly\n", count: 2000)
+        // Unfiltered input exercises the single-write packing path without
+        // relying on one compressor beating another on this tiny fixture.
+        let url = try Self.vectorFixturePDF(content: content, flate: false)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let doc = try PDFCoreDocument(path: url.path)
+        let before = try doc.pageContentBytes(pageIndex: 0)
+        let first = try doc.minifyContentStreams(writerTakesEncoded: true)
+        #expect(first.streams == 1 && first.savedBytes > 0)
+        #expect(try doc.pageContentBytes(pageIndex: 0) == before)
+        let second = try doc.minifyContentStreams(writerTakesEncoded: true)
+        #expect(second.streams == 0 && second.savedBytes == 0)
+    }
+
+    @Test(.hangGuard) func postMinifyPackNeverChangesDecodedBytes() throws {
+        // Larger than the ordinary non-quantizing minifier's 8 MiB cap.
+        // This path must pack, not parse/minify/quantize the original bytes.
+        let content = String(repeating: "0.000 0.000 m 1.000 1.000 l S\n", count: 310000)
+        let url = try Self.vectorFixturePDF(content: content, flate: false)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let document = try PDFCoreDocument(path: url.path)
+        let before = try document.pageContentBytes(pageIndex: 0)
+        let packed = try document.minifyContentStreams(writerTakesEncoded: true, packOnly: true)
+        #expect(packed.streams == 1 && packed.savedBytes > 0)
+        #expect(try document.pageContentBytes(pageIndex: 0) == before)
+        let again = try document.minifyContentStreams(writerTakesEncoded: true, packOnly: true)
+        #expect(again.streams == 0 && again.savedBytes == 0)
+    }
+
     // MARK: - Stage-2 Impl A: CTM-Scale-Aware Vector Coordinate Quantizer
 
     /// Hilfsfixture für eine einzelne Seite mit beliebigen Content-Bytes,

@@ -12,6 +12,9 @@
 #include <qpdf/QPDFNumberTreeObjectHelper.hh> /* Masterplan N1 */
 #include <qpdf/Pl_Buffer.hh>
 #include <qpdf/Pl_Discard.hh>
+#include <qpdf/Pl_Count.hh>
+#include <unordered_map>
+#include <numeric>
 #include <qpdf/Pl_Flate.hh>   /* Phase V2-9 – compression level des Writers */
 #include <shared_mutex>
 #include <zlib.h>      /* Z_DEFAULT_COMPRESSION für den Flate-Level-Schutz (C7) */
@@ -525,12 +528,12 @@ int pdfcore_check(pdfcore_document_t *doc)
                     QPDFObjectHandle dict = obj.getDict();
                     QPDFObjectHandle length = dict.getKey("/Length");
                     if (length.isInteger() && !doc->qpdf.isEncrypted()) {
-                        Pl_Buffer raw("raw");
+                        Pl_Discard rawSink;
+                        Pl_Count raw("raw", &rawSink);
                         bool rawAttempted = false;
                         if (obj.pipeStreamData(&raw, &rawAttempted, 0, qpdf_dl_none,
                                                true, false)) {
-                            std::unique_ptr<Buffer> b(raw.getBuffer());
-                            if (b && static_cast<long long>(b->getSize())
+                            if (static_cast<long long>(raw.getCount())
                                     != length.getIntValue()) {
                                 streamsOK = false;
                             }
@@ -13376,7 +13379,7 @@ public:
     ContentFlatePacker(ContentFlatePacker const&) = delete;
     ContentFlatePacker& operator=(ContentFlatePacker const&) = delete;
 
-    bool pack(std::string const& plain, std::string& packed)
+    bool pack(std::string const& plain, std::string& packed, bool verify = true)
     {
         if (plain.empty()) { return false; }
         std::string tmp;
@@ -13402,6 +13405,7 @@ public:
             tmp.resize(written);
         }
         // Vollständig zurücklesen: exakt die Ausgangsbytes, kein Rest.
+        if (verify) {
         check_.resize(plain.size());
         uLongf checkLen = static_cast<uLongf>(check_.size());
         if (uncompress(reinterpret_cast<Bytef*>(&check_[0]), &checkLen,
@@ -13410,6 +13414,7 @@ public:
             || checkLen != plain.size()
             || std::memcmp(check_.data(), plain.data(), plain.size()) != 0) {
             return false;
+        }
         }
         if (tmp.capacity() > tmp.size() + 4096) {
             std::string tight(tmp.data(), tmp.size());
@@ -13431,6 +13436,8 @@ struct ContentEncodeJob {
     std::string packed;
     bool changed = false;
     bool packedOk = false;
+    bool packUnchanged = false; // only the single-write, encoded-byte path
+    bool packOnly = false; // never change decoded bytes (post-minify repack)
 };
 
 bool minZlibCompress9(std::string const& plain, std::string& out)
@@ -13459,8 +13466,19 @@ void processContentEncodeJob(ContentEncodeJob& job, ContentFlatePacker& packer)
     std::string minified;
     bool didQuantize = false;
     size_t unqLen = 0;
-    if (!minMinifyOneEx(job.input, job.quantCtx, minified, didQuantize, &unqLen)) {
-        job.changed = false;
+    if (job.packOnly || !minMinifyOneEx(job.input, job.quantCtx, minified, didQuantize, &unqLen)) {
+        // Minification is optional; packing the ORIGINAL decoded bytes is
+        // still useful (and often substantially smaller than serial zlib-9).
+        // Never reinterpret rejected syntax, never accept equal/larger bytes.
+        if (job.packUnchanged && packer.pack(job.input, job.packed)
+            && static_cast<long long>(job.packed.size()) < job.before) {
+            job.changed = true;
+            job.packedOk = true;
+        } else {
+            job.changed = false;
+            job.packedOk = false;
+            std::string().swap(job.packed);
+        }
         std::string().swap(job.input);
         return;
     }
@@ -13723,10 +13741,11 @@ int pdfcore_minify_content_streams_cancellable(
     PDFCORE_GUARD_END(-1)
 }
 
-int pdfcore_minify_content_streams_v2(
+static int minifyContentStreamsImpl(
     pdfcore_document_t *doc,
     int writer_takes_encoded,
     int quantize_vectors,
+    bool pack_only,
     int (*should_continue)(void *context),
     void *context,
     int *streamsMinified,
@@ -13741,7 +13760,7 @@ int pdfcore_minify_content_streams_v2(
         if (cancel.isCancelled()) { return PDFCORE_ERR_CANCELLED; }
 
         bool const doQuant = (quantize_vectors != 0);
-        size_t const streamCap = doQuant
+        size_t const streamCap = (doQuant || pack_only)
             ? minVectorQuantStreamCapBytes
             : static_cast<size_t>(minContentStreamCapBytes);
 
@@ -13790,6 +13809,8 @@ int pdfcore_minify_content_streams_v2(
         // denselben parallelen libdeflate-Pool (Level 6) für schnelles Never-Grow.
         bool const preEncode = writer_takes_encoded != 0
             && !doc->qpdf.isEncrypted() && !Pl_Flate::zopfli_enabled();
+
+        if (pack_only && !preEncode) return 0;
 
         int const level = preEncode ? kContentFlateLevel : 6;
         size_t const memBudget = contentFlateParallelBudgetBytes();
@@ -13945,7 +13966,7 @@ int pdfcore_minify_content_streams_v2(
                 }
             }
 
-            if (plain) {
+            if (plain && !preEncode) {
                 std::string minified;
                 bool didQuantize = false;
                 size_t unqLen = 0;
@@ -13994,6 +14015,8 @@ int pdfcore_minify_content_streams_v2(
                 job.filter = filter;
                 job.decodeParms = dict.getKey("/DecodeParms");
                 job.before = before;
+                job.packUnchanged = preEncode;
+                job.packOnly = pack_only;
                 job.quantCtx = std::move(qctx);
                 job.input.swap(decoded);
                 ContentFlatePacker& packer = pool
@@ -14016,6 +14039,8 @@ int pdfcore_minify_content_streams_v2(
             job.filter = filter;
             job.decodeParms = dict.getKey("/DecodeParms");
             job.before = before;
+            job.packUnchanged = preEncode;
+            job.packOnly = pack_only;
             job.quantCtx = std::move(qctx);
             job.input.swap(decoded);
             batchDataBytes += itemDataBytes;
@@ -14034,6 +14059,27 @@ int pdfcore_minify_content_streams_v2(
     }
     PDFCORE_GUARD_END(-1)
 }
+int pdfcore_minify_content_streams_v2(
+    pdfcore_document_t *doc, int writer_takes_encoded, int quantize_vectors,
+    int (*should_continue)(void *context), void *context,
+    int *streamsMinified, long long *bytesSavedEstimate)
+{
+    PDFCORE_GUARD_BEGIN
+    return minifyContentStreamsImpl(doc, writer_takes_encoded, quantize_vectors,
+        false, should_continue, context, streamsMinified, bytesSavedEstimate);
+    PDFCORE_GUARD_END(-1)
+}
+
+int pdfcore_pack_content_streams_losslessly(
+    pdfcore_document_t *doc, int (*should_continue)(void *context), void *context,
+    int *streamsPacked, long long *bytesSaved)
+{
+    PDFCORE_GUARD_BEGIN
+    return minifyContentStreamsImpl(doc, 1, 0, true, should_continue, context,
+        streamsPacked, bytesSaved);
+    PDFCORE_GUARD_END(-1)
+}
+
 int pdfcore_space_inventory(pdfcore_document_t *doc,
                             long long document_bytes,
                             pdfcore_space_inventory_t *out)
@@ -17254,6 +17300,9 @@ struct PfgPage {
     QPDFObjectHandle page, stream, resources;
     std::vector<MinToken> tokens;
     std::vector<PfgBlock> blocks;
+    std::set<std::string> safeStates;
+    std::string decoded, packed;
+    int calls = 0;
 };
 std::string pfgEmit(std::vector<PfgCommand> const& commands, int64_t x, int64_t y,
                     std::string const& paint)
@@ -17367,7 +17416,7 @@ bool pfgParse(PfgPage& p)
             else if (op == "EMC") { if (--marked < 0) return false; }
             else if (op == "gs") {
                 safe = safe && i == start+1 && p.tokens[start].type == MinTok::Name
-                    && pfgSafeGS(p.resources,p.tokens[start].text);
+                    && p.safeStates.count(p.tokens[start].text) != 0;
             } else if (op == "cs" || op == "scn" || op == "sc") {
                 // Custom/pattern color spaces can depend on the caller's Resources.
                 safe = false;
@@ -17440,12 +17489,36 @@ int pdfcore_factor_repeated_vector_contours(pdfcore_document_t* doc, int* calls)
         if (!p.resources.isDictionary()) continue;
         auto xo = p.resources.getKey("/XObject");
         if (xo.isDictionary()) for (auto const& k : xo.getKeys()) names.insert(k);
-        MinParser parser(decoded);
-        if (!parser.parseTokens(p.tokens,0) || !pfgParse(p) || p.blocks.empty()) continue;
-        for (auto const& b : p.blocks) for (auto const& part : b.parts) {
-            auto& shape = shapes[part.key]; ++shape.count; shape.box = part.box;
-        }
+        auto states = p.resources.getKey("/ExtGState");
+        if (states.isDictionary()) for (auto const& key : states.getKeys())
+            if (pfgSafeGS(p.resources,key)) p.safeStates.insert(key);
+        p.decoded.swap(decoded);
         targets.push_back(std::move(p));
+    }
+    // QPDF graph prefetch above and deterministic aggregation below remain
+    // serial. Workers only tokenize/group immutable owned page buffers.
+    auto parallelPages = [&](auto work) {
+        ContentFlateSlotLease lease;
+        lease.acquire(std::min<unsigned>(4,targets.size()),contentFlatePCoreCount());
+        std::atomic<size_t> next{0}; std::vector<std::thread> threads;
+        std::atomic<bool> failed{false};
+        auto run = [&] {
+            for (;;) {
+                size_t i = next.fetch_add(1); if (i >= targets.size()) break;
+                try { work(targets[i]); } catch (...) { failed = true; }
+            }
+        };
+        try { for (unsigned i=1;i<lease.workers();++i) threads.emplace_back(run); } catch (...) {}
+        run(); for (auto& t : threads) t.join();
+        if (failed) throw std::runtime_error("contour worker failed");
+    };
+    parallelPages([&](PfgPage& p) {
+        MinParser parser(p.decoded);
+        if (!parser.parseTokens(p.tokens,0) || !pfgParse(p)) { p.tokens.clear(); p.blocks.clear(); }
+        std::string().swap(p.decoded);
+    });
+    for (auto const& p : targets) for (auto const& b : p.blocks) for (auto const& part : b.parts) {
+        auto& shape = shapes[part.key]; ++shape.count; shape.box = part.box;
     }
     size_t number = 0, winners = 0;
     for (auto& kv : shapes) {
@@ -17456,6 +17529,31 @@ int pdfcore_factor_repeated_vector_contours(pdfcore_document_t* doc, int* calls)
         names.insert(shape.name); ++winners;
     }
     if (!winners) return PDFCORE_OK;
+    // Build replacement bytes and encode independently; no graph access.
+    parallelPages([&](PfgPage& p) {
+        std::string output; size_t pos=0;
+        auto emit=[&](size_t a,size_t b) {
+            for(size_t j=a;j<b;++j) {output+=p.tokens[j].text;output+='\n';}
+        };
+        auto const& lookup=shapes;
+        for(auto const& block:p.blocks) {
+            bool change=false;
+            for(auto const& part:block.parts) if(!lookup.at(part.key).name.empty()) change=true;
+            if(!change) continue;
+            emit(pos,block.begin);
+            for(auto const& part:block.parts) {
+                auto const& shape=lookup.at(part.key);
+                if(shape.name.empty()) {output+=part.original;continue;}
+                output+="q 1 0 0 1 "+pfgDecimal(part.x)+" "+pfgDecimal(part.y)+" cm "+shape.name+" Do Q\n";
+                ++p.calls;
+            }
+            pos=block.end;
+        }
+        if(p.calls) {
+            emit(pos,p.tokens.size());
+            if(!minZlibCompress9(output,p.packed)) throw std::runtime_error("contour Flate failed");
+        }
+    });
     // Roll back both content and page-local Resources on ALL failure paths.
     struct Undo {
         QPDFObjectHandle page, stream, resources, filter, parms;
@@ -17475,18 +17573,10 @@ int pdfcore_factor_repeated_vector_contours(pdfcore_document_t* doc, int* calls)
         for (auto& p : targets) {
             auto res = p.resources.shallowCopy(); auto xo = res.getKey("/XObject");
             xo = xo.isDictionary() ? xo.shallowCopy() : QPDFObjectHandle::newDictionary();
-            std::string output; size_t pos = 0; int pageCalls = 0;
-            auto emit = [&](size_t a, size_t b) {
-                for (size_t j = a; j < b; ++j) { output += p.tokens[j].text; output += '\n'; }
-            };
-            for (auto const& block : p.blocks) {
-                bool change = false;
-                for (auto const& part : block.parts) if (!shapes[part.key].name.empty()) change = true;
-                if (!change) continue;
-                emit(pos,block.begin);
-                for (auto const& part : block.parts) {
+            if (!p.calls) continue;
+            for (auto const& block : p.blocks) for (auto const& part : block.parts) {
                     auto& shape = shapes[part.key];
-                    if (shape.name.empty()) { output += part.original; continue; }
+                    if (shape.name.empty()) continue;
                     if (!shape.form.isStream()) {
                         shape.form = QPDFObjectHandle::newStream(&doc->qpdf,part.key);
                         auto d = shape.form.getDict();
@@ -17497,28 +17587,363 @@ int pdfcore_factor_repeated_vector_contours(pdfcore_document_t* doc, int* calls)
                         d.replaceKey("/BBox",QPDFObjectHandle::parse("["+pfgDecimal(b.x0)+" "+pfgDecimal(b.y0)+" "+pfgDecimal(b.x1)+" "+pfgDecimal(b.y1)+"]"));
                     }
                     xo.replaceKey(shape.name,shape.form);
-                    output += "q 1 0 0 1 "+pfgDecimal(part.x)+" "+pfgDecimal(part.y)+" cm "+shape.name+" Do Q\n";
-                    ++pageCalls;
-                }
-                pos = block.end;
             }
-            if (!pageCalls) continue;
-            emit(pos,p.tokens.size());
             auto d = p.stream.getDict(); auto raw = p.stream.getRawStreamData();
             undo.push_back({p.page,p.stream,p.page.getKey("/Resources"),d.getKey("/Filter"),d.getKey("/DecodeParms"),p.page.hasKey("/Resources"),
                 std::string(reinterpret_cast<char const*>(raw->getBuffer()),raw->getSize())});
             // The preceding minifier may have set filterOnWrite(false).
             // Supply encoded Flate bytes ourselves; do not rely on the writer
             // to compress a replacement of such an already-packed stream.
-            std::string packed;
-            if (!minZlibCompress9(output,packed)) throw std::runtime_error("contour Flate failed");
-            p.stream.replaceStreamData(packed,QPDFObjectHandle::newName("/FlateDecode"),QPDFObjectHandle::newNull());
+            p.stream.replaceStreamData(p.packed,QPDFObjectHandle::newName("/FlateDecode"),QPDFObjectHandle::newNull());
             res.replaceKey("/XObject",xo); p.page.replaceKey("/Resources",res);
-            totalCalls += pageCalls;
+            totalCalls += p.calls;
         }
         if (!totalCalls || pfgWrittenSize(doc->qpdf) >= before) { restore(); return PDFCORE_OK; }
     } catch (...) { restore(); throw; }
     if (calls) *calls = totalCalls;
     return PDFCORE_OK;
+    PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
+}
+
+namespace {
+// Workers only see owned bytes and scalar metadata, never QPDF objects.
+struct FlateImageJob {
+    QPDFObjectHandle stream, base;
+    int w=0,h=0,bpc=0,channels=0,colors=0,predictor=1;
+    bool indexed=false, paletteAllowed=false, smask=false;
+    std::string raw, palette, samples, packed, outputPalette;
+    int outputBpc=0, outputChannels=0, outputPredictor=1;
+    bool outputIndexed=false;
+};
+int fiPaeth(int a,int b,int c) {
+    int p=a+b-c, pa=std::abs(p-a),pb=std::abs(p-b),pc=std::abs(p-c);
+    return pa<=pb && pa<=pc ? a : (pb<=pc ? b : c);
+}
+unsigned fiGet(std::string const& s,size_t row,size_t x,int bits) {
+    size_t bit=x*bits; return (static_cast<unsigned char>(s[row+bit/8]) >> (8-bits-bit%8)) & ((1u<<bits)-1);
+}
+void fiSet(std::string& s,size_t row,size_t x,int bits,unsigned v) {
+    size_t bit=x*bits; s[row+bit/8] = static_cast<char>(static_cast<unsigned char>(s[row+bit/8]) | (v << (8-bits-bit%8)));
+}
+bool fiInflate(std::string const& raw,size_t cap,std::string& out) {
+    out.resize(cap); uLongf len=cap;
+    if (uncompress(reinterpret_cast<Bytef*>(&out[0]),&len,
+        reinterpret_cast<Bytef const*>(raw.data()),raw.size())!=Z_OK) return false;
+    out.resize(len); return true;
+}
+bool fiUnfilter(std::string const& encoded,int w,int h,int bits,int channels,int predictor,std::string& out) {
+    size_t rb=(size_t(w)*channels*bits+7)/8, bpp=std::max(1,(channels*bits+7)/8);
+    size_t need=(rb+(predictor>=10 ? 1:0))*h;
+    if (encoded.size()<need) return false;
+    out.assign(rb*h,'\0');
+    if (predictor==1) { out.assign(encoded.data(),need); return true; }
+    if (predictor==2) {
+        out.assign(encoded.data(),need); unsigned mask=(1u<<bits)-1;
+        for (int y=0;y<h;++y) for (size_t x=channels;x<size_t(w)*channels;++x) {
+            unsigned v=(fiGet(out,y*rb,x,bits)+fiGet(out,y*rb,x-channels,bits))&mask;
+            size_t bit=x*bits,off=y*rb+bit/8; unsigned shift=8-bits-bit%8;
+            out[off]=static_cast<char>((static_cast<unsigned char>(out[off]) & ~(mask<<shift)) | (v<<shift));
+        }
+        return true;
+    }
+    if (predictor<10 || predictor>15) return false;
+    size_t pos=0;
+    for (int y=0;y<h;++y) {
+        int f=static_cast<unsigned char>(encoded[pos++]); if(f>4) return false;
+        for (size_t x=0;x<rb;++x) {
+            int a=x>=bpp ? static_cast<unsigned char>(out[y*rb+x-bpp]):0;
+            int b=y ? static_cast<unsigned char>(out[(y-1)*rb+x]):0;
+            int c=y && x>=bpp ? static_cast<unsigned char>(out[(y-1)*rb+x-bpp]):0;
+            int p=f==0 ? 0 : f==1 ? a : f==2 ? b : f==3 ? (a+b)/2 : fiPaeth(a,b,c);
+            out[y*rb+x]=static_cast<char>(static_cast<unsigned char>(encoded[pos++])+p);
+        }
+    }
+    return true;
+}
+std::string fiPNG(std::string const& raw,int w,int h,int bits,int channels) {
+    size_t rb=(size_t(w)*channels*bits+7)/8,bpp=std::max(1,(channels*bits+7)/8);
+    std::string out((rb+1)*h,'\0');
+    std::vector<unsigned char> candidates(rb*5), zero(rb,0);
+    auto const* data=reinterpret_cast<unsigned char const*>(raw.data());
+    for(int y=0;y<h;++y) {
+        auto const* row=data+y*rb;auto const* up=y ? row-rb:zero.data();
+        uint64_t scores[5]{};
+        // Separate vectorizable loops: no per-sample filter dispatch and no
+        // dependency on the previous output byte (only original input rows).
+        for(size_t x=0;x<rb;++x) {
+            unsigned char r=row[x];candidates[x]=r;
+            scores[0]+=std::abs(static_cast<int>(static_cast<int8_t>(r)));
+        }
+        for(size_t x=0;x<rb;++x) {
+            unsigned char r=row[x]-(x>=bpp ? row[x-bpp]:0);candidates[rb+x]=r;
+            scores[1]+=std::abs(static_cast<int>(static_cast<int8_t>(r)));
+        }
+        for(size_t x=0;x<rb;++x) {
+            unsigned char r=row[x]-up[x];candidates[2*rb+x]=r;
+            scores[2]+=std::abs(static_cast<int>(static_cast<int8_t>(r)));
+        }
+        for(size_t x=0;x<rb;++x) {
+            unsigned char r=row[x]-((int(x>=bpp ? row[x-bpp]:0)+up[x])/2);candidates[3*rb+x]=r;
+            scores[3]+=std::abs(static_cast<int>(static_cast<int8_t>(r)));
+        }
+        for(size_t x=0;x<rb;++x) {
+            unsigned char r=row[x]-fiPaeth(x>=bpp ? row[x-bpp]:0,up[x],x>=bpp ? up[x-bpp]:0);candidates[4*rb+x]=r;
+            scores[4]+=std::abs(static_cast<int>(static_cast<int8_t>(r)));
+        }
+        int best=0;for(int f=1;f<5;++f) if(scores[f]<scores[best]) best=f;
+        out[y*(rb+1)]=static_cast<char>(best);
+        std::memcpy(&out[y*(rb+1)+1],candidates.data()+best*rb,rb);
+    }
+    return out;
+}
+std::string fiSamples(std::string const& raw,int w,int h,int bits,int channels,
+                      bool indexed,std::string const& palette,int colors) {
+    size_t rb=(size_t(w)*(indexed?1:channels)*bits+7)/8;
+    if(!indexed && bits==8) return raw.substr(0,size_t(w)*h*channels);
+    std::string out(size_t(w)*h*channels,'\0'); unsigned max=(1u<<bits)-1;
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
+        unsigned index=indexed ? fiGet(raw,y*rb,x,bits):0;
+        if(indexed && index>=unsigned(colors)) return {};
+        for(int c=0;c<channels;++c) out[(size_t(y)*w+x)*channels+c]=indexed
+            ? palette[index*channels+c] : static_cast<char>(fiGet(raw,y*rb,size_t(x)*channels+c,bits)*255/max);
+    }
+    return out;
+}
+std::vector<int> fiPaletteOrder(std::vector<unsigned char> const& ids,int w,int h,int n) {
+    std::vector<uint32_t> weights(n*n,0);
+    auto edge=[&](int a,int b) { if(a!=b) {++weights[a*n+b];++weights[b*n+a];} };
+    for(int y=0;y<h;++y) for(int x=0;x<w;++x) {
+        int a=ids[size_t(y)*w+x]; if(x) edge(a,ids[size_t(y)*w+x-1]); if(y) edge(a,ids[size_t(y-1)*w+x]);
+    }
+    struct Edge { int a,b; uint32_t weight; };
+    std::vector<Edge> edges; for(int a=0;a<n;++a) for(int b=a+1;b<n;++b) edges.push_back({a,b,weights[a*n+b]});
+    std::sort(edges.begin(),edges.end(),[](Edge const&a,Edge const&b) {
+        if(a.weight!=b.weight) return a.weight>b.weight;
+        return a.a!=b.a ? a.a<b.a : a.b<b.b;
+    });
+    std::vector<int> parent(n),degree(n,0);std::iota(parent.begin(),parent.end(),0);
+    std::vector<std::vector<int>> adj(n);
+    auto root=[&](int a) { while(parent[a]!=a) { parent[a]=parent[parent[a]];a=parent[a]; } return a; };
+    for(auto const&e:edges) if(degree[e.a]<2 && degree[e.b]<2 && root(e.a)!=root(e.b)) {
+        parent[root(e.a)]=root(e.b);++degree[e.a];++degree[e.b];adj[e.a].push_back(e.b);adj[e.b].push_back(e.a);
+    }
+    int current=0,previous=-1;while(degree[current]>1) ++current;
+    std::vector<int> order;
+    while(current>=0) {
+        order.push_back(current);int next=-1;for(int a:adj[current]) if(a!=previous) next=a;
+        previous=current;current=next;
+    }
+    for(int pass=0;pass<4;++pass) {
+        int64_t gain=0;int left=0,right=0;
+        for(int i=0;i<n-1;++i) for(int j=i+1;j<n;++j) {
+            int64_t delta=0;
+            if(i) delta+=int64_t(weights[order[i-1]*n+order[j]])-weights[order[i-1]*n+order[i]];
+            if(j+1<n) delta+=int64_t(weights[order[i]*n+order[j+1]])-weights[order[j]*n+order[j+1]];
+            if(delta>gain) {gain=delta;left=i;right=j;}
+        }
+        if(!gain) break;std::reverse(order.begin()+left,order.begin()+right+1);
+    }
+    return order;
+}
+void fiProcess(FlateImageJob& j,ContentFlatePacker& packer) {
+    int sourceChannels=j.indexed?1:j.channels;
+    size_t rb=(size_t(j.w)*sourceChannels*j.bpc+7)/8;
+    std::string inflated,raw;
+    if(!fiInflate(j.raw,2*(rb+1)*j.h+(1u<<20),inflated) || !fiUnfilter(inflated,j.w,j.h,j.bpc,sourceChannels,j.predictor,raw)) return;
+    j.samples=fiSamples(raw,j.w,j.h,j.bpc,j.channels,j.indexed,j.palette,j.colors);
+    if(j.samples.empty()) return;
+    j.outputBpc=j.bpc;j.outputChannels=sourceChannels;j.outputIndexed=j.indexed;j.outputPalette=j.palette;
+    // Include dictionary and palette serialization cost in the serial commit gate.
+    // Here a payload-only gate cheaply prunes hopeless proposals.
+    auto candidate=[&](std::string const& pixels,int bits,int channels,bool indexed,std::string const& palette) {
+        for(int predictor : {1,15}) {
+            std::string encoded=predictor==1 ? pixels:fiPNG(pixels,j.w,j.h,bits,channels), packed;
+            if(!packer.pack(encoded,packed,false) || packed.size()>=j.raw.size()
+                || (!j.packed.empty() && packed.size()+palette.size()>=j.packed.size()+j.outputPalette.size())) continue;
+            j.packed.swap(packed);j.outputBpc=bits;j.outputChannels=channels;
+            j.outputPredictor=predictor;j.outputIndexed=indexed;j.outputPalette=palette;
+        }
+    };
+    auto optimize=[&] {
+    if(j.smask) {
+        bool reduced=false;
+        for(int bits:{1,2,4}) {
+            int step=255/((1<<bits)-1);bool exact=true;
+            for(unsigned char v:j.samples) if(v%step) {exact=false;break;}
+            if(!exact) continue;
+            size_t row=(size_t(j.w)*bits+7)/8;std::string pixels(row*j.h,'\0');
+            for(int y=0;y<j.h;++y) for(int x=0;x<j.w;++x) fiSet(pixels,y*row,x,bits,static_cast<unsigned char>(j.samples[size_t(y)*j.w+x])/step);
+            candidate(pixels,bits,1,false,{});reduced=true;break;
+        }
+        if(!reduced) candidate(raw,j.bpc,sourceChannels,false,{});
+    } else {
+        if(!(j.paletteAllowed || j.indexed)) {
+            candidate(raw,j.bpc,sourceChannels,j.indexed,j.palette);return;
+        }
+        // Fixed-size open-addressing avoids a hash-node lookup/allocation per
+        // sample. At most 256 of 1024 slots are occupied, so probing is bounded.
+        uint32_t keys[1024];std::fill(std::begin(keys),std::end(keys),UINT32_MAX);
+        unsigned char values[1024]{};std::vector<std::string> palette;
+        std::vector<unsigned char> ids;ids.reserve(size_t(j.w)*j.h);
+        for(size_t p=0;p<j.samples.size();p+=j.channels) {
+            uint32_t key=0;for(int c=0;c<j.channels;++c) key=(key<<8)|static_cast<unsigned char>(j.samples[p+c]);
+            size_t slot=(key*2654435761u)>>22;
+            while(keys[slot]!=UINT32_MAX && keys[slot]!=key) slot=(slot+1)&1023;
+            if(keys[slot]==UINT32_MAX) {
+                if(palette.size()==256) {
+                    candidate(raw,j.bpc,sourceChannels,j.indexed,j.palette);return;
+                }
+                int id=int(palette.size());keys[slot]=key;values[slot]=id;
+                palette.push_back(j.samples.substr(p,j.channels));ids.push_back(id);
+            } else ids.push_back(values[slot]);
+        }
+        int n=int(palette.size());if(!n) return;
+        auto order=fiPaletteOrder(ids,j.w,j.h,n);std::vector<unsigned char> remap(n);
+        std::string lookup;for(int i=0;i<n;++i) {remap[order[i]]=i;lookup+=palette[order[i]];}
+        int bits=n<=2?1:n<=4?2:n<=16?4:8;
+        size_t row=(size_t(j.w)*bits+7)/8;std::string pixels(row*j.h,'\0');
+        for(int y=0;y<j.h;++y) for(int x=0;x<j.w;++x) fiSet(pixels,y*row,x,bits,remap[ids[size_t(y)*j.w+x]]);
+        candidate(pixels,bits,1,true,lookup);
+    }
+    };
+    optimize();
+    if(j.packed.empty()) return;
+    // Verify only the winning proposal, independently with system zlib,
+    // unfiltering and reconstructed RGB/Gray samples. No graph mutation yet.
+    std::string back,unfiltered;
+    size_t outputRow=(size_t(j.w)*j.outputChannels*j.outputBpc+7)/8;
+    size_t encodedSize=(outputRow+(j.outputPredictor==15?1:0))*j.h;
+    if(!fiInflate(j.packed,encodedSize,back)
+        || !fiUnfilter(back,j.w,j.h,j.outputBpc,j.outputChannels,j.outputPredictor,unfiltered)
+        || fiSamples(unfiltered,j.w,j.h,j.outputBpc,j.channels,j.outputIndexed,j.outputPalette,
+            j.outputIndexed?int(j.outputPalette.size()/j.channels):0)!=j.samples) j.packed.clear();
+
+}
+}
+
+int pdfcore_optimize_flate_images_losslessly(pdfcore_document_t* doc,int* imagesOptimized,long long* bytesSaved)
+{
+    PDFCORE_GUARD_BEGIN
+    if(!doc) return PDFCORE_ERR_OPEN;
+    if(imagesOptimized) *imagesOptimized=0;if(bytesSaved) *bytesSaved=0;
+    if(doc->qpdf.isEncrypted() || Pl_Flate::zopfli_enabled()) return PDFCORE_OK;
+    int major=0,minor=0;
+    if(std::sscanf(doc->qpdf.getPDFVersion().c_str(),"%d.%d",&major,&minor)!=2
+        || major<1 || (major==1 && minor<2)) return PDFCORE_OK;
+    auto objects=doc->qpdf.getAllObjects();std::set<QPDFObjGen> masks;
+    for(auto obj:objects) if(obj.isStream()) {
+        auto mask=obj.getDict().getKey("/SMask");if(mask.isStream()) masks.insert(mask.getObjGen());
+    }
+    std::vector<FlateImageJob> batch;size_t batchBytes=0;
+    auto flush=[&] {
+        if(batch.empty()) return;
+        unsigned workers=std::min<unsigned>(4,std::min<unsigned>(contentFlatePCoreCount(),batch.size()));
+        workers=std::max(1u,workers);
+        ContentFlateSlotLease lease; // process-wide encoder slots
+        lease.acquire(workers,contentFlatePCoreCount());
+        workers=lease.workers();
+        std::atomic<size_t> next{0};std::vector<std::thread> threads;
+        auto work=[&] {
+            try {
+                ContentFlatePacker packer(kContentFlateLevel);
+                for(;;) {size_t i=next.fetch_add(1);if(i>=batch.size()) break;
+                    try {fiProcess(batch[i],packer);} catch(...) {batch[i].packed.clear();}
+                }
+            } catch(...) { /* keep untouched streams on allocation failure */ }
+        };
+        // Joining is exception safe even when the OS refuses another worker.
+        try {for(unsigned i=1;i<workers;++i) threads.emplace_back(work);} catch(...) {}
+        work();for(auto& t:threads) t.join();
+        for(auto& j:batch) if(!j.packed.empty()) {
+            auto old=j.stream.getDict();auto proposed=old.shallowCopy();
+            proposed.replaceKey("/BitsPerComponent",QPDFObjectHandle::newInteger(j.outputBpc));
+            if(j.outputIndexed) {
+                auto cs=QPDFObjectHandle::newArray();cs.appendItem(QPDFObjectHandle::newName("/Indexed"));
+                cs.appendItem(j.base);cs.appendItem(QPDFObjectHandle::newInteger(j.outputPalette.size()/j.channels-1));
+                cs.appendItem(QPDFObjectHandle::newString(j.outputPalette));proposed.replaceKey("/ColorSpace",cs);
+            }
+            auto parms=QPDFObjectHandle::newNull();
+            if(j.outputPredictor==15) {
+                parms=QPDFObjectHandle::newDictionary();
+                parms.replaceKey("/Predictor",QPDFObjectHandle::newInteger(15));
+                parms.replaceKey("/Columns",QPDFObjectHandle::newInteger(j.w));
+                parms.replaceKey("/Colors",QPDFObjectHandle::newInteger(j.outputChannels));
+                parms.replaceKey("/BitsPerComponent",QPDFObjectHandle::newInteger(j.outputBpc));
+                proposed.replaceKey("/DecodeParms",parms);
+            } else proposed.removeKey("/DecodeParms");
+            proposed.replaceKey("/Filter",QPDFObjectHandle::newName("/FlateDecode"));
+            proposed.replaceKey("/Length",QPDFObjectHandle::newInteger(j.packed.size()));
+            // Existing indirect lookup objects stay alive if shared: do not
+            // credit their potential GC. New inline lookup is fully charged.
+            long long before=j.raw.size()+old.unparse().size(),after=j.packed.size()+proposed.unparse().size();
+            if(after+64>=before) continue;
+            j.stream.replaceStreamData(j.packed,QPDFObjectHandle::newName("/FlateDecode"),parms);
+            auto d=j.stream.getDict();d.replaceKey("/BitsPerComponent",proposed.getKey("/BitsPerComponent"));
+            if(j.outputIndexed) d.replaceKey("/ColorSpace",proposed.getKey("/ColorSpace"));
+            j.stream.setFilterOnWrite(false);
+            if(imagesOptimized) ++*imagesOptimized;if(bytesSaved) *bytesSaved+=before-after;
+        }
+        batch.clear();batchBytes=0;
+    };
+    for(auto obj:objects) {
+        if(!obj.isStream()) continue;
+        try {
+            auto d=obj.getDict();if(!d.getKey("/Subtype").isNameAndEquals("/Image") || !filter_is_flate_only(d)
+                || d.hasKey("/Decode") || d.hasKey("/Mask") || d.hasKey("/ImageMask")) continue;
+            auto length=d.getKey("/Length");if(!length.isInteger() || length.getIntValue()<4096 || length.getIntValue()>(64<<20)) continue;
+            auto width=d.getKey("/Width"),height=d.getKey("/Height"),bits=d.getKey("/BitsPerComponent");
+            if(!width.isInteger() || !height.isInteger() || !bits.isInteger()) continue;
+            auto w=width.getIntValue(),h=height.getIntValue(),bpc=bits.getIntValue();
+            if(w<=0 || h<=0 || w>(16<<20) || h>(16<<20) || w*h>(16<<20) || (bpc!=1 && bpc!=2 && bpc!=4 && bpc!=8)) continue;
+            FlateImageJob j;j.stream=obj;j.w=int(w);j.h=int(h);j.bpc=int(bpc);j.smask=masks.count(obj.getObjGen());
+            auto cs=d.getKey("/ColorSpace");j.base=cs;
+            if(cs.isArray() && cs.getArrayNItems()==4 && cs.getArrayItem(0).isNameAndEquals("/Indexed")) {
+                if(j.smask) continue;
+                j.indexed=true;j.base=cs.getArrayItem(1);
+                auto count=cs.getArrayItem(2);if(!count.isInteger() || count.getIntValue()<0 || count.getIntValue()>255) continue;
+                j.colors=int(count.getIntValue())+1;auto lookup=cs.getArrayItem(3);
+                if(lookup.isString()) j.palette=lookup.getStringValue();
+                else if(lookup.isStream()) {
+                    Pl_Buffer buf("palette");Pl_Limit limit("palette-limit",&buf,768);
+                    if(!lookup.pipeStreamData(&limit,nullptr,0,qpdf_dl_generalized,true,false)) continue;
+                    std::unique_ptr<Buffer> b(buf.getBuffer());j.palette.assign(reinterpret_cast<char const*>(b->getBuffer()),b->getSize());
+                } else continue;
+                cs=j.base;
+            }
+            if(cs.isNameAndEquals("/DeviceGray")) j.channels=1;
+            else if(cs.isNameAndEquals("/DeviceRGB")) j.channels=3;
+            else if(cs.isArray() && cs.getArrayNItems()==2 && cs.getArrayItem(0).isNameAndEquals("/ICCBased")) {
+                auto profile=cs.getArrayItem(1);if(!profile.isStream()) continue;
+                auto n=profile.getDict().getKey("/N");if(!n.isInteger() || (n.getIntValue()!=1 && n.getIntValue()!=3)) continue;
+                j.channels=int(n.getIntValue());
+            } else continue; // CMYK (including ICC4) NEVER changes.
+            if(j.smask && (!cs.isNameAndEquals("/DeviceGray") || j.channels!=1)) continue;
+            j.paletteAllowed=cs.isName() && (j.channels==1 || j.channels==3);
+            if(j.indexed && j.palette.size()<size_t(j.colors*j.channels)) continue;
+            if(j.indexed) j.palette.resize(j.colors*j.channels);
+            auto parms=d.getKey("/DecodeParms");
+            if(parms.isArray() && parms.getArrayNItems()==1) parms=parms.getArrayItem(0);
+            if(!parms.isNull() && !parms.isDictionary()) continue;
+            if(parms.isDictionary()) {
+                auto pred=parms.getKey("/Predictor");if(!pred.isNull() && !pred.isInteger()) continue;
+                auto predictor=pred.isInteger()?pred.getIntValue():1;
+                if(predictor!=1 && predictor!=2 && (predictor<10 || predictor>15)) continue;
+                j.predictor=int(predictor);
+                bool valid=true;
+                for(auto const& kv:std::vector<std::pair<std::string,int>>{{"/Colors",j.indexed?1:j.channels},{"/Columns",j.w},{"/BitsPerComponent",j.bpc}}) {
+                    auto v=parms.getKey(kv.first);
+                    int def=kv.first=="/BitsPerComponent"?8:1;
+                    if(j.predictor!=1 && ((v.isNull()?def:(v.isInteger()?v.getIntValue():-1))!=kv.second)) valid=false;
+                }
+                if(!valid) continue;
+            }
+            size_t estimate=size_t(j.w)*j.h*j.channels;
+            if(!batch.empty() && batchBytes+estimate>(64u<<20)) flush();
+            auto raw=obj.getRawStreamData();if(raw->getSize()<4096 || raw->getSize()>(64u<<20)) continue;
+            j.raw.assign(reinterpret_cast<char const*>(raw->getBuffer()),raw->getSize());
+            batchBytes+=estimate;batch.push_back(std::move(j));if(batch.size()>=16) flush();
+        } catch(...) { continue; }
+    }
+    flush();return PDFCORE_OK;
     PDFCORE_GUARD_END(PDFCORE_ERR_INTERNAL)
 }
