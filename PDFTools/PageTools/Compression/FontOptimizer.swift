@@ -243,7 +243,7 @@ enum FontOptimizer {
         }
 
         var active = document
-        try active.save(to: checkpointURL)
+        try SpeedTrace.measure("fonts.checkpointSave") { try active.save(to: checkpointURL) }
         // Entscheidungen zeigen auf Objektnummern des LIVE-Handles. Jeder
         // Rückweg lädt den Checkpoint neu, und libqpdf nummeriert beim
         // Schreiben um – danach müssen die Entscheidungen neu abgebildet
@@ -273,11 +273,13 @@ enum FontOptimizer {
                 batch = nil
             }
             if let batch, batch.keptFonts == 0, batch.subsettedFonts == decisions.count {
-                try active.save(to: candidateURL)
+                try SpeedTrace.measure("fonts.candidateSave") { try active.save(to: candidateURL) }
                 let samplePages = Array(Set(decisions.flatMap {
                     renderSamplePages($0.pages)
                 })).sorted()
-                let verdict = verify(checkpointURL, candidateURL, samplePages)
+                let verdict = SpeedTrace.measure("fonts.verify") {
+                    verify(checkpointURL, candidateURL, samplePages)
+                }
                 if verdict == .unmeasurable {
                     return try abandon(decisions, checkpointURL: checkpointURL, outcome: Outcome(document: active))
                 }
@@ -415,9 +417,18 @@ enum FontOptimizer {
                               _ samplePages: [Int]) -> QAVerdict {
         let before: PDFSemanticSnapshot
         let after: PDFSemanticSnapshot
+        // Stage 4 (Z8): Beide Schnappschüsse sind unabhängig (zwei fertige
+        // Dateien, je ein eigener Hilfsprozess) und laufen gleichzeitig. Die
+        // Auswertung behält die serielle Rangfolge: Ein Fehler beim Vorher-
+        // Schnappschuss entscheidet vor einem Fehler beim Nachher-Schnappschuss.
+        let captures: [Result<PDFSemanticSnapshot, Error>] = SpeedTrace.measure("fonts.snapshots") {
+            ParallelWork.map(count: 2, limit: 2) { index in
+                Result { try PDFSemanticSnapshot.capture(index == 0 ? preURL : candidateURL) }
+            }
+        }
         do {
-            before = try PDFSemanticSnapshot.capture(preURL)
-            after = try PDFSemanticSnapshot.capture(candidateURL)
+            before = try captures[0].get()
+            after = try captures[1].get()
         } catch is PDFSemanticSnapshot.SnapshotError {
             return .unmeasurable
         } catch {
@@ -440,9 +451,11 @@ enum FontOptimizer {
         // Pixelgleichheit genügt – die vollen Seitenmetriken (SSIM, Tinte)
         // kosteten je Seite rund drei Sekunden, von denen die Entscheidung
         // nichts nutzte (2026-10-15: 55-Seiten-Formular, 10 Seiten, 32 s).
-        let identical = (try? RenderDifferential.pagesIdentical(
-            sourceURL: preURL, outputURL: candidateURL,
-            pages: samplePages)) ?? false
+        let identical = SpeedTrace.measure("fonts.render") {
+            (try? RenderDifferential.pagesIdentical(
+                sourceURL: preURL, outputURL: candidateURL,
+                pages: samplePages)) ?? false
+        }
         return identical ? .passes : .fails
     }
 

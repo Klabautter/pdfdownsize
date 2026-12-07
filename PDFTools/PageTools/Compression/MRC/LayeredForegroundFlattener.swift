@@ -360,42 +360,56 @@ enum LayeredForegroundFlattener {
         let preset = QualityGatePreset(ssimThreshold: options.image.ssimThreshold)
         guard preset == .smart else { return [] }
 
-        let pages = eligiblePages(resources: resources,
-                                  pageAnalyses: pageAnalyses,
-                                  inputURL: inputURL)
+        let pages = SpeedTrace.measure("flatten.eligible") {
+            eligiblePages(resources: resources, pageAnalyses: pageAnalyses, inputURL: inputURL)
+        }
         guard !pages.isEmpty else { return [] }
         if let isCancelled, isCancelled() { throw CancellationError() }
 
-        // Phase 2 (parallel): each worker processes its pages in bounded batches,
-        // resetting CGPDFDocument every `documentResetInterval` pages to evict
-        // decoded JBIG2/page caches. Clean 2-layer pages run layer-space composite
-        // QA inline reusing the decoded mask + FG; exotic or sparse borderline
-        // pages queue for full-page PDFKit QA.
+        // Phase 2 (parallel): workers claim pages from a shared cursor in page
+        // order and reopen CGPDFDocument every `documentResetInterval` pages to
+        // evict decoded JBIG2/page caches. Clean 2-layer pages run layer-space
+        // composite QA inline reusing the decoded mask + FG; exotic or sparse
+        // borderline pages queue for full-page PDFKit QA.
+        //
+        // Stage 4 (Z2): dynamic claiming instead of a fixed stride. On
+        // heterogeneous CPUs (Apple M4: 4 P + 6 E cores) a fixed `i, i+w, …`
+        // split gave every worker the same page count, so the workers that
+        // landed on efficiency cores set the wall time. Each page's result
+        // depends only on that page; outputs are sorted by page index below.
         let workers = min(HardwareBudgetProfile.current.flattenerWorkers, pages.count)
+        let phase2Start = ContinuousClock.now
+        let pageCursor = WorkCursor(count: pages.count)
         let workerResults: [([MRCProvision], [Draft])] = ParallelWork.map(
             count: workers, limit: workers
-        ) { workerIndex in
+        ) { _ in
             var verified: [MRCProvision] = []
             var fallbackDrafts: [Draft] = []
 
-            var myIndices: [Int] = []
-            var cursor = workerIndex
-            while cursor < pages.count {
-                myIndices.append(cursor)
-                cursor += workers
-            }
-
-            var batchStart = 0
-            while batchStart < myIndices.count {
+            var exhausted = false
+            while !exhausted {
                 if let isCancelled, isCancelled() { break }
-                let batchEnd = min(myIndices.count, batchStart + documentResetInterval)
+                guard let firstIndex = pageCursor.next() else { break }
                 autoreleasepool {
-                    guard let cgDoc = CGPDFDocument(inputURL as CFURL) else { return }
-                    for pos in batchStart..<batchEnd {
-                        if let isCancelled, isCancelled() { break }
-                        let page = pages[myIndices[pos]]
+                    let cgDoc = CGPDFDocument(inputURL as CFURL)
+                    var claimed: Int? = firstIndex
+                    var processed = 0
+                    while let pageIndexInList = claimed {
+                        processed += 1
+                        defer {
+                            if processed >= documentResetInterval || (isCancelled?() ?? false) {
+                                claimed = nil
+                            } else {
+                                claimed = pageCursor.next()
+                                if claimed == nil { exhausted = true }
+                            }
+                        }
+                        // Fail closed like before: no document, no flattening.
+                        guard let cgDoc else { continue }
+                        let page = pages[pageIndexInList]
                         let start = ContinuousClock.now
                         autoreleasepool {
+                            let tMask = ContinuousClock.now
                             guard let cgPage = cgDoc.page(at: page.pageIndex + 1),
                                   let maskBits = copyDecodedOneBitMaskBytes(
                                       page: cgPage,
@@ -403,13 +417,14 @@ enum LayeredForegroundFlattener {
                                       isExplicitMask: page.isExplicitMask,
                                       expectedWidth: page.maskWidth,
                                       expectedHeight: page.maskHeight),
-                                  let (sample, grid) = sampleInkColorWithGrid(
+                                  SpeedTrace.mark("flatten.p2.maskCum", since: tMask),
+                                  let (sample, grid) = SpeedTrace.measure("flatten.p2.sampleCum", { sampleInkColorWithGrid(
                                       foreground: page.foreground,
                                       maskBits: maskBits,
                                       maskWidth: page.maskWidth,
                                       maskHeight: page.maskHeight,
                                       inkBit: page.inkBit,
-                                      pixels: pixels) else { return }
+                                      pixels: pixels) }) else { return }
 
                             if sample.isMonochrome,
                                let payload = encodeSolidPayload(components: sample.components,
@@ -433,13 +448,13 @@ enum LayeredForegroundFlattener {
                                     fallbackDrafts.append(draft)
                                     return
                                 }
-                                if let quality = measureLayerSpaceQA(
+                                if let quality = SpeedTrace.measure("flatten.p2.solidQACum", { measureLayerSpaceQA(
                                        background: page.background,
                                        grid: grid,
                                        solidRed: sample.red,
                                        solidGreen: sample.green,
                                        solidBlue: sample.blue,
-                                       pixels: pixels) {
+                                       pixels: pixels) }) {
                                     if passesPageQA(quality) {
                                         verified.append(makeProvision(
                                             draft: draft, quality: quality,
@@ -462,9 +477,9 @@ enum LayeredForegroundFlattener {
                             // the same layer-space composite QA. Clean 2-layer
                             // pages only; everything else stays KEEP.
                             guard multiColorDownsampleEnabled, page.canUseLayerSpaceQA,
-                                  let m1 = downsampleMultiColorForeground(
+                                  let m1 = SpeedTrace.measure("flatten.p2.m1Cum", { downsampleMultiColorForeground(
                                       page: page, sample: sample, maskBits: maskBits,
-                                      pixels: pixels, backend: options.image.jpegBackend)
+                                      pixels: pixels, backend: options.image.jpegBackend) })
                             else { return }
                             verified.append(makeProvision(
                                 draft: m1.draft, quality: m1.quality,
@@ -472,10 +487,10 @@ enum LayeredForegroundFlattener {
                         }
                     }
                 }
-                batchStart = batchEnd
             }
             return (verified, fallbackDrafts)
         }
+        SpeedTrace.add("flatten.p2.wall", ms: stageMs(since: phase2Start))
         if let isCancelled, isCancelled() { throw CancellationError() }
 
         var verified = workerResults.flatMap { $0.0 }
@@ -500,7 +515,7 @@ enum LayeredForegroundFlattener {
                             predictor: false,
                             decodeApplied: draft.page.foreground.hasDecodeArray)
                     }
-                    try scratch.save(to: scratchURL)
+                    try SpeedTrace.measure("flatten.p3.scratchSave") { try scratch.save(to: scratchURL) }
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -511,26 +526,25 @@ enum LayeredForegroundFlattener {
 
             let qaWorkers = min(HardwareBudgetProfile.current.flattenerFallbackWorkers, fallbackDrafts.count)
             let qaStart = ContinuousClock.now
+            // Same dynamic page claiming as Phase 2 (heterogeneous cores);
+            // claims are spread over the workers (a few drafts → one each).
+            let draftCursor = WorkCursor(count: fallbackDrafts.count)
+            let claimSize = max(1, min(documentResetInterval,
+                                       (fallbackDrafts.count + qaWorkers - 1) / max(1, qaWorkers)))
             let fallbackVerified: [[MRCProvision]] = ParallelWork.map(
                 count: qaWorkers, limit: qaWorkers
-            ) { workerIndex in
+            ) { _ in
                 var passed: [MRCProvision] = []
-                var myIndices: [Int] = []
-                var cursor = workerIndex
-                while cursor < fallbackDrafts.count {
-                    myIndices.append(cursor)
-                    cursor += qaWorkers
-                }
-                var batchStart = 0
-                while batchStart < myIndices.count {
+                while true {
                     if let isCancelled, isCancelled() { break }
-                    let batchEnd = min(myIndices.count, batchStart + documentResetInterval)
+                    let batch = draftCursor.next(upTo: claimSize)
+                    guard !batch.isEmpty else { break }
                     autoreleasepool {
                         guard let sourceDoc = PDFDocument(url: inputURL),
                               let outputDoc = PDFDocument(url: scratchURL) else { return }
-                        for pos in batchStart..<batchEnd {
+                        for draftIndex in batch {
                             if let isCancelled, isCancelled() { break }
-                            let draft = fallbackDrafts[myIndices[pos]]
+                            let draft = fallbackDrafts[draftIndex]
                             let quality: MRCPageQuality? = autoreleasepool {
                                 guard let srcPage = sourceDoc.page(at: draft.page.pageIndex),
                                       let outPage = outputDoc.page(at: draft.page.pageIndex) else {
@@ -545,16 +559,43 @@ enum LayeredForegroundFlattener {
                             passed.append(makeProvision(draft: draft, quality: quality, runtimeMs: runtimeMs))
                         }
                     }
-                    batchStart = batchEnd
                 }
                 return passed
             }
+            SpeedTrace.add("flatten.p3.qaWall", ms: stageMs(since: qaStart))
+            SpeedTrace.add("flatten.p3.pages", ms: Double(fallbackDrafts.count))
             if let isCancelled, isCancelled() { throw CancellationError() }
             verified.append(contentsOf: fallbackVerified.flatMap { $0 })
         }
 
         verified.sort { $0.pageIndex < $1.pageIndex }
         return verified
+    }
+
+    /// Stage 4 (Z2) – shared, lock-protected claim cursor over `0..<count`
+    /// (indices handed out in ascending order, each exactly once).
+    final class WorkCursor: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextIndex = 0
+        let count: Int
+
+        init(count: Int) { self.count = count }
+
+        func next() -> Int? {
+            lock.lock(); defer { lock.unlock() }
+            guard nextIndex < count else { return nil }
+            defer { nextIndex += 1 }
+            return nextIndex
+        }
+
+        /// Claims up to `limit` consecutive indices at once (empty = done).
+        func next(upTo limit: Int) -> Range<Int> {
+            lock.lock(); defer { lock.unlock() }
+            let start = nextIndex
+            let end = min(count, start + max(1, limit))
+            nextIndex = max(nextIndex, end)
+            return start..<max(start, end)
+        }
     }
 
     // MARK: M1 — Multi-Colour Foreground Downsample
@@ -759,9 +800,11 @@ enum LayeredForegroundFlattener {
               totalInk < UInt64(page.maskWidth) * UInt64(page.maskHeight) else { return nil }
 
         // Original full-resolution foreground and background on the QA grid.
+        let tDec = ContinuousClock.now
         guard let origImage = pixels.decodedImage(for: fg, target: qaSize),
               let origFG = renderRGBA(origImage, size: qaSize),
-              let bgImage = pixels.decodedImage(for: page.background, target: qaSize),
+              SpeedTrace.mark("flatten.m1.fgDecodeCum", since: tDec),
+              let bgImage = SpeedTrace.measure("flatten.m1.bgDecodeCum", { pixels.decodedImage(for: page.background, target: qaSize) }),
               let bgRGBA = renderRGBA(bgImage, size: qaSize) else { return nil }
         let grid = SampleGrid(width: qaSize.width, height: qaSize.height, fgRGBA: origFG,
                               inkCellCount: qaCells.ink, xCellCount: qaCells.xCount,
@@ -772,7 +815,7 @@ enum LayeredForegroundFlattener {
                                                     divisor: rung.divisor),
                   target.width <= page.maskWidth, target.height <= page.maskHeight,
                   target.width < fg.width, target.height < fg.height else { continue }
-            let encoded: Data? = autoreleasepool {
+            let encoded: Data? = SpeedTrace.measure("flatten.m1.encodeCum") { autoreleasepool {
                 // The QA-grid decode already holds more pixels than the target:
                 // resample it instead of decoding the JPX/JPEG a second time.
                 let reduced = target.width <= qaSize.width && target.height <= qaSize.height
@@ -786,19 +829,19 @@ enum LayeredForegroundFlattener {
                 return encodeMultiColorPayload(foregroundRGBA: reducedRGBA, cells: cells,
                                                components: components, quality: rung.quality,
                                                backend: backend)
-            }
+            } }
             // Per-stream never-grow. Larger rungs only grow further.
             guard let payload = encoded else { continue }
             guard payload.count < fg.encodedByteCount else { break }
 
-            let quality: MRCPageQuality? = autoreleasepool {
+            let quality: MRCPageQuality? = SpeedTrace.measure("flatten.m1.qaCum") { autoreleasepool {
                 guard let decoded = ImageResampler.decodeJPEG(payload),
                       decoded.width == target.width, decoded.height == target.height,
                       let candidate = renderRGBA(decoded, size: qaSize, interpolation: .none)
                 else { return nil }
                 return compositeQA(bgRGBA: bgRGBA, grid: grid, solidRed: 0, solidGreen: 0,
                                    solidBlue: 0, candidateFG: candidate)
-            }
+            } }
             guard let quality, passesPageQA(quality) else { continue }
 
             var descriptor = FlattenForegroundDescriptor(

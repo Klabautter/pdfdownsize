@@ -277,11 +277,23 @@ enum PDFValidator {
         }()
         defer { renderJob?.abandon() }
 
+        // Stage 4 (Z5): Die libqpdf-Strukturprüfung (eigenes Handle, eigene
+        // Sperre, liest nur die Ausgabedatei) hängt weder an den Snapshots
+        // noch an PDFKit. Sie startet deshalb sofort auf einem eigenen Thread
+        // und läuft GLEICHZEITIG mit der Snapshot-Erfassung (Hilfsprozess);
+        // ausgewertet wird sie an derselben Stelle wie bisher – Befund,
+        // Meldungstext und Reihenfolge im Bericht bleiben gleich. Bei einem
+        // vorzeitigen Ende (Abbruch, Zeitlimit) wird das Ergebnis verworfen.
+        let structureJob: StructureCheckJob? = policy.runsStructureCheck
+            ? StructureCheckJob(outputURL: outputURL) : nil
+
         // Masterplan C2: Die Snapshots entstehen VOR der Strukturprüfung –
         // Text-, Annotations- und Geometrievergleiche lesen dann aus ihnen,
         // statt die Referenz noch einmal im Hauptprozess per PDFKit zu öffnen.
         var snapshots: (before: PDFSemanticSnapshot, after: PDFSemanticSnapshot)?
         var snapshotError: Error?
+        let snapshotStart = ContinuousClock.now
+        defer { SpeedTrace.mark("validator.total", since: snapshotStart) }
         if policy.failsOnSemanticSeverity != nil, let referenceURL {
             do {
                 let before = try referenceSnapshot ?? PDFSemanticSnapshot.capture(referenceURL, isCancelled: isCancelled)
@@ -304,7 +316,9 @@ enum PDFValidator {
             return report
         }
         if isCancelled?() == true { return report }
+        SpeedTrace.mark("validator.snapshotsDone", since: snapshotStart)
 
+        let openStart = ContinuousClock.now
         guard let outDoc = PDFDocument(url: outputURL), !outDoc.isLocked else {
             report.fail("Ausgabe kann nicht geöffnet werden", ValidationFinding(
                 kind: .structure, severity: .fatal, pages: [],
@@ -325,6 +339,8 @@ enum PDFValidator {
             refDoc = nil
         }
 
+        SpeedTrace.mark("validator.pdfkitOpen", since: openStart)
+        let structureStart = ContinuousClock.now
         validateStructure(outDoc,
                           expectedPageCount: policy.expectedPageCount,
                           reference: refDoc,
@@ -336,11 +352,12 @@ enum PDFValidator {
 
         // Masterplan Schritt 8 – unabhängige Strukturprüfung über libqpdf.
         // PDFKit öffnet auch Dokumente, die strukturell beschädigt sind.
-        if policy.runsStructureCheck {
-            do {
-                let core = try PDFCoreDocument(path: outputURL.path)
-                try core.check()
-            } catch {
+        SpeedTrace.mark("validator.validateStructure", since: structureStart)
+        if let structureJob {
+            let waitStart = ContinuousClock.now
+            let structureError = structureJob.value()
+            SpeedTrace.mark("validator.qpdfCheckWait", since: waitStart)
+            if let error = structureError {
                 report.fail("Strukturprüfung (qpdf) fehlgeschlagen: "
                     + "\(error.localizedDescription)", ValidationFinding(
                     kind: .structure, severity: .error, pages: [],
@@ -350,6 +367,8 @@ enum PDFValidator {
         }
 
         if isCancelled?() == true { return report }
+        let semanticStart = ContinuousClock.now
+        defer { SpeedTrace.mark("validator.compareAndRender", since: semanticStart) }
 
         // Vollständiger semantischer Vergleich gegen die Referenz.
         //
@@ -528,6 +547,42 @@ enum PDFValidator {
     /// sofort im eigenen Hilfsprozess, `value()` wartet auf das Ergebnis.
     /// `abandon()` beendet einen noch laufenden Hilfsprozess (über dieselbe
     /// Abbruchabfrage wie ein Nutzerabbruch, N27) und wartet, bis er weg ist.
+    /// Stage 4 (Z5) – libqpdf-Strukturprüfung (`PDFCoreDocument` öffnen +
+    /// `pdfcore_check`) auf einem eigenen Thread. Liefert den Fehler oder nil;
+    /// `value()` ist mehrfach abrufbar. Der Lauf ist nicht abbrechbar
+    /// (pdfcore_check hat keinen Abbruchpunkt); wird das Ergebnis nicht mehr
+    /// gebraucht, endet er für sich und gibt sein Handle frei.
+    private final class StructureCheckJob: @unchecked Sendable {
+        private let done = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var error: Error?
+
+        init(outputURL: URL) {
+            DispatchQueue(label: "pdftools.structure-check", qos: .userInitiated).async {
+                let start = ContinuousClock.now
+                let failure: Error? = autoreleasepool {
+                    do {
+                        let core = try PDFCoreDocument(path: outputURL.path)
+                        try core.check()
+                        return nil
+                    } catch {
+                        return error
+                    }
+                }
+                SpeedTrace.mark("validator.qpdfCheckRun", since: start)
+                self.lock.lock(); self.error = failure; self.lock.unlock()
+                self.done.signal()
+            }
+        }
+
+        func value() -> Error? {
+            done.wait()
+            done.signal()
+            lock.lock(); defer { lock.unlock() }
+            return error
+        }
+    }
+
     private final class RenderSampleJob: @unchecked Sendable {
         private let done = DispatchSemaphore(value: 0)
         private let lock = NSLock()
