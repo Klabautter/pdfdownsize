@@ -573,6 +573,16 @@ enum CompressionExecutor {
             }
         }
 
+        // All image and SMask replacements are complete. This pass only
+        // changes encoding, never decoded samples (including Qualität).
+        if plan.traceVersion >= 2 {
+            _ = try StageTimer.run(stageTimer, .resourceGCMs) {
+                try pass("flate-images-lossless", fallback: (images: 0, savedBytes: 0)) {
+                    try activeDocument.optimizeFlateImagesLosslessly()
+                }
+            }
+        }
+
         // Seiten-Thumbnails (/Thumb): NACH GC, VOR Metadaten/Write. Immer
         // aktiv, keine Politik – reine Vorschaubilder, kein Inhalt. Der
         // Validator prüft sie nicht (kein Snapshot-Feld), qpdf --check
