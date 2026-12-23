@@ -528,8 +528,6 @@ enum CandidateGenerator {
         let actionsByCandidate: [CandidateID: ImageCompressionAction]
         /// Payload-Ablage je Candidate (über den CandidateStore).
         let payloadByCandidate: [CandidateID: CandidatePayload]
-        /// JBIG2-Globals (klein, nur beim Race-Gewinner vorhanden).
-        let globalsByCandidate: [CandidateID: Data]
         /// Klassifikation für Trace und ResourceDecision (nil = strukturelles
         /// KEEP vor jeder Dekodierung).
         let classification: ResourceClassification?
@@ -757,7 +755,6 @@ enum CandidateGenerator {
                                            candidates: candidates),
                          actionsByCandidate: actions,
                          payloadByCandidate: payloads,
-                         globalsByCandidate: generated.globalsByCandidate,
                          classification: generated.classification,
                          documentScan: generated.documentScan)
     }
@@ -796,7 +793,6 @@ enum CandidateGenerator {
         private(set) var transforms: [(candidate: CompressionCandidate,
                                        action: ImageCompressionAction,
                                        payload: Data?)] = []
-        private(set) var globals: [CandidateID: Data] = [:]
         private(set) var keepReason = KeepReason.withinBudget
         private(set) var classification: ResourceClassification?
         /// JPEG-Quelle im DPI-Budget, die nur wegen ihrer Bitdichte hier ist.
@@ -966,7 +962,6 @@ enum CandidateGenerator {
         /// Bilevel-Race-Ergebnis in Setform (§9.7).
         mutating func applyBilevelRace(action: ImageCompressionAction,
                                        payload: Data?,
-                                       raceGlobals: Data?,
                                        workingBytes: Int64) {
             switch action {
             case .ccittG4:
@@ -981,9 +976,6 @@ enum CandidateGenerator {
                     measurement: nil, runtimeMs: 0, workingBytes: workingBytes,
                     reason: "kleinster bitidenter Bilevel-Kandidat (Race §9.7)",
                     action: action)
-                if let raceGlobals, let last = transforms.last {
-                    globals[last.candidate.id] = raceGlobals
-                }
             case .keep(_, let reason, _):
                 keepReason = reason
             default:
@@ -1007,7 +999,7 @@ enum CandidateGenerator {
                                       imageClass: .scan),
                       measurement: measurement) else { return }
             let target = PixelSize(width: reduction.buffer.width, height: reduction.buffer.height)
-            let (race, payload, raceGlobals) = CompressionPlanner.bilevelRace(
+            let (race, payload) = CompressionPlanner.bilevelRace(
                 buffer: reduction.buffer, resource: resource, pixels: pixels)
             let codec: MRCMaskCodec
             let expected: Int
@@ -1016,18 +1008,15 @@ enum CandidateGenerator {
             case .jbig2(_, _, let bytes): (codec, expected) = (.jbig2, bytes)
             default: return
             }
-            let added = add(kind: .bilevelResampled(target: target, codec: codec),
-                            isLossless: false, data: payload, measurement: measurement,
-                            runtimeMs: 0, workingBytes: Int64(reduction.buffer.data.count),
-                            reason: "Bilevel auf \(ratio.target)/\(ratio.source) der Auflösung, Tinte und "
-                                + "Preset-Grenzen gehalten",
-                            action: .bilevelResampled(objectID: objectID, target: target,
-                                                      codec: codec,
-                                                      originalEncodedBytes: originalBytes,
-                                                      expectedEncodedBytes: expected))
-            if added, let raceGlobals, let last = transforms.last {
-                globals[last.candidate.id] = raceGlobals
-            }
+            add(kind: .bilevelResampled(target: target, codec: codec),
+                isLossless: false, data: payload, measurement: measurement,
+                runtimeMs: 0, workingBytes: Int64(reduction.buffer.data.count),
+                reason: "Bilevel auf \(ratio.target)/\(ratio.source) der Auflösung, Tinte und "
+                    + "Preset-Grenzen gehalten",
+                action: .bilevelResampled(objectID: objectID, target: target,
+                                          codec: codec,
+                                          originalEncodedBytes: originalBytes,
+                                          expectedEncodedBytes: expected))
         }
 
         /// Strukturelles KEEP vor jeder Dekodierung abschließen.
@@ -1100,12 +1089,11 @@ enum CandidateGenerator {
                     keepReason = .decodeFailed
                     return
                 }
-                let (action, payload, raceGlobals) =
+                let (action, payload) =
                     CompressionPlanner.bilevelRace(buffer: buffer,
                                                    resource: resource,
                                                    pixels: pixels)
                 applyBilevelRace(action: action, payload: payload,
-                                 raceGlobals: raceGlobals,
                                  workingBytes: Int64(buffer.data.count))
                 addResampledBilevel(buffer: buffer)
                 return
@@ -1225,12 +1213,11 @@ enum CandidateGenerator {
                     finishStructural(.bilevelKept)
                     return
                 }
-                let (action, payload, raceGlobals) =
+                let (action, payload) =
                     CompressionPlanner.bilevelRace(buffer: scan.buffer,
                                                    resource: resource,
                                                    pixels: pixels)
                 applyBilevelRace(action: action, payload: payload,
-                                 raceGlobals: raceGlobals,
                                  workingBytes: Int64(scan.buffer.data.count))
                 return
             }
@@ -2931,7 +2918,6 @@ enum CandidateGenerator {
             }
             return Generated(set: set, actionsByCandidate: actions,
                              payloadByCandidate: payloadBy,
-                             globalsByCandidate: globals,
                              classification: classification,
                              documentScan: isDocumentScan)
         }

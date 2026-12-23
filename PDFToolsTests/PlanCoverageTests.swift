@@ -156,7 +156,7 @@ import PDFKit
                                   resource: PDFObjectID(objectNumber: 1, generation: 0),
                                   candidate: CandidateID("c1"),
                                   kind: .keep)
-        guard case .file(let url, _) = payload else {
+        guard case .file(let url, _, _) = payload else {
             Issue.record("Erwartete Dateiauslagerung, bekam \(payload)")
             return
         }

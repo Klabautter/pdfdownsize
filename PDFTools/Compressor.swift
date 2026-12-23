@@ -796,6 +796,12 @@ struct Compressor {
         // ebenso wie die Warnung. Ohne Ziel bleibt das Ergebnis nil –
         // das Verhalten mode-basierter Aufrufe ist unverändert.
         var warnings: [String] = []
+        // Nur, wenn die Ausgabe überhaupt geliefert wird: Bilder, die nicht so
+        // ersetzt wurden, wie der Plan es vorsah, sondern im Original blieben.
+        let keptUnverified = passedThrough ? 0 : execution.keptUnverified.count
+        if keptUnverified > 0 {
+            warnings.append("\(keptUnverified) Bild(er) im Original belassen: geprüfte Bilddaten nicht verfügbar")
+        }
         var targetResult: TargetSizeResult?
         if case .targetBytes(let requested) = options.goal,
            outcome.plan.traceVersion >= 2 {
@@ -831,7 +837,7 @@ struct Compressor {
                                  targetRequestedBytes: targetResult?.requestedBytes,
                                  targetMet: targetResult?.targetMet,
                                  selectedCandidateCount:
-                                     outcome.plan.transformedActions.count,
+                                     outcome.plan.transformedActions.count - keptUnverified,
                                  warningSummary: warnings)
     }
 

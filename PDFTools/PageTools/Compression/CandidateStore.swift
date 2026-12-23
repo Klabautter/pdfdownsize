@@ -12,21 +12,30 @@ import Foundation
 //
 // Dateinamen sind deterministisch (Ressource + CandidateID), das Instanz-
 // verzeichnis isoliert parallele Läufe. Aufräumen ist RAII: deinit und
-// cancel() entfernen alles. Der bestehende CompressionPlanArtifacts-Cache
-// bleibt NICHT angetastet – er nimmt weiterhin ausschließlich die Payload
-// des GEWÄHLTEN Kandidaten auf (Executor-Fallback bei verworfenem Cache).
+// cancel() entfernen alles. CompressionPlanArtifacts verweist je Bild auf die
+// Payload des GEWÄHLTEN Kandidaten. Was nicht im RAM liegt, trägt die
+// Prüfsumme der beim Planen geprüften Bytes.
 
 /// Ablageort einer Kandidaten-Payload.
 enum CandidatePayload: Equatable, Sendable {
     case memory(Data)
-    case file(URL, bytes: Int)
+    case file(URL, bytes: Int, sha256: String)
     case regenerable(CandidateRecipe)
 
     var byteCount: Int? {
         switch self {
         case .memory(let data): return data.count
-        case .file(_, let bytes): return bytes
+        case .file(_, let bytes, _): return bytes
         case .regenerable: return nil
+        }
+    }
+
+    /// Ob `data` genau die Bytes sind, die beim Planen geprüft wurden.
+    func matches(_ data: Data) -> Bool {
+        switch self {
+        case .memory(let planned): return planned == data
+        case .file(_, _, let sha256): return sha256 == FileDigest.sha256(data)
+        case .regenerable(let recipe): return recipe.sha256 == FileDigest.sha256(data)
         }
     }
 }
@@ -40,6 +49,8 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
     let kindSummary: String
     let pixelCount: Int
     let estimatedBytes: Int
+    /// Prüfsumme der geplanten Bytes: Nur wer sie trifft, wird eingesetzt.
+    let sha256: String
 }
 
  final class CandidateStore: @unchecked Sendable {
@@ -119,7 +130,7 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
         guard !cancelled, !data.isEmpty else {
             return regenerablePayload(key: key, resource: resource,
                                       candidate: candidate, kind: kind,
-                                      estimatedBytes: data.count)
+                                      planned: data)
         }
 
         // 1. Klein → RAM (Payload-Grenze UND Gesamtbudget).
@@ -138,33 +149,35 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
                 try data.write(to: url, options: .atomic)
                 fileBytes += data.count
                 spilledToDisk += 1
-                let payload = CandidatePayload.file(url, bytes: data.count)
+                let payload = CandidatePayload.file(url, bytes: data.count,
+                                                    sha256: FileDigest.sha256(data))
                 payloads[key] = payload
                 return payload
             } catch {
                 // Schreibfehler: lieber metadata-only alsabortieren.
                 return regenerablePayload(key: key, resource: resource,
                                           candidate: candidate, kind: kind,
-                                          estimatedBytes: data.count)
+                                          planned: data)
             }
         }
 
         // 3. Sehr groß → metadata-only.
         return regenerablePayload(key: key, resource: resource,
                                   candidate: candidate, kind: kind,
-                                  estimatedBytes: data.count)
+                                  planned: data)
     }
 
     private func regenerablePayload(key: String, resource: PDFObjectID,
                                     candidate: CandidateID, kind: CandidateKind,
-                                    estimatedBytes: Int) -> CandidatePayload {
+                                    planned: Data) -> CandidatePayload {
         regenerableCount += 1
         let recipe = CandidateRecipe(
             resourceID: CandidateSet.resourceID(for: resource),
             candidateID: candidate.rawValue,
             kindSummary: Self.kindSummary(kind),
             pixelCount: 0,
-            estimatedBytes: max(0, estimatedBytes))
+            estimatedBytes: planned.count,
+            sha256: FileDigest.sha256(planned))
         let payload = CandidatePayload.regenerable(recipe)
         payloads[key] = payload
         return payload
@@ -200,8 +213,8 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
             switch (current, item.payload) {
             case (.memory(let x), .memory(let y)):
                 guard x.count == y.count else { return false }
-            case (.file(let x, let xBytes), .file(let y, let yBytes)):
-                guard x == y, xBytes == yBytes,
+            case (.file(let x, let xBytes, let xHash), .file(let y, let yBytes, let yHash)):
+                guard x == y, xBytes == yBytes, xHash == yHash,
                       let size = (try? FileManager.default.attributesOfItem(atPath: x.path))?[.size]
                         as? NSNumber, size.intValue == xBytes else { return false }
             case (.regenerable(let x), .regenerable(let y)):
@@ -213,13 +226,14 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
         return true
     }
 
-    /// Lädt die Bytes einer Payload; `nil` für regenerierbare Kandidaten.
+    /// Lädt die Bytes einer Payload; `nil` für regenerierbare Kandidaten und
+    /// für Dateien, die nicht mehr die geplanten Bytes enthalten.
     func data(for payload: CandidatePayload) -> Data? {
         switch payload {
         case .memory(let data): return data
-        case .file(let url, _):
+        case .file(let url, _, _):
             lock.lock(); defer { lock.unlock() }
-            return try? Data(contentsOf: url)
+            return (try? Data(contentsOf: url)).flatMap { payload.matches($0) ? $0 : nil }
         case .regenerable: return nil
         }
     }
@@ -258,13 +272,13 @@ struct CandidateRecipe: Equatable, Codable, Sendable {
     private func releaseBytes(_ payload: CandidatePayload) {
         switch payload {
         case .memory(let data): ramBytes -= data.count
-        case .file(_, let bytes): fileBytes -= bytes
+        case .file(_, let bytes, _): fileBytes -= bytes
         case .regenerable: break
         }
     }
 
     private func removeFile(of payload: CandidatePayload) {
-        if case .file(let url, _) = payload {
+        if case .file(let url, _, _) = payload {
             try? FileManager.default.removeItem(at: url)
         }
     }

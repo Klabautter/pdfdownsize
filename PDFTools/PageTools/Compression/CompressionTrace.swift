@@ -239,7 +239,7 @@ enum CompressionTraceWriter {
                                        execution: CompressionExecutor.Result,
                                        classifications: [PDFObjectID: ResourceClassification] = [:])
         -> [CompressionTrace.Resource] {
-        let rejected = Set(execution.rejectedByBridge)
+        let rejected = Set(execution.rejectedByBridge + execution.keptUnverified)
         let decisionReasons = Dictionary(plan.decisions.map { ($0.resourceID, $0.reason) },
                                          uniquingKeysWith: { first, _ in first })
         return resources.map { resource in

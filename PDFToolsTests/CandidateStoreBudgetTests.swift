@@ -55,7 +55,7 @@ import Foundation
         let payload = store.store(bytes, resource: object, candidate: candidate,
                                   kind: .flate(target: PixelSize(width: 32, height: 32),
                                                grayscale: false, predictor: true))
-        guard case .file(let url, let count) = payload else {
+        guard case .file(let url, let count, _) = payload else {
             Issue.record("Große Payload muss auf die Platte: \(payload)")
             return
         }

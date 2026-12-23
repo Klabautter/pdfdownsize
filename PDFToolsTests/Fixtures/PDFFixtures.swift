@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import PDFKit
+import pdfcore
 @testable import PDFTools
 
 /// Synthetische PDF-Fixtures (Epic Phase 6) – reproduzierbar erzeugbar,
@@ -659,6 +660,21 @@ enum PDFFixtures {
         return url
     }
 
+    /// JBIG2 mit Symbolwörterbuch, nur als Eingabe für Tests: Die App liest
+    /// solche Bilder, schreibt sie aber nicht mehr.
+    private static func symbolJBIG2(_ buffer: BilevelBuffer) -> (page: Data, globals: Data)? {
+        var page: UnsafeMutablePointer<UInt8>?, globals: UnsafeMutablePointer<UInt8>?
+        var pageLength = 0, globalsLength = 0
+        defer { free(page); free(globals) }
+        let status = buffer.data.withUnsafeBytes { raw in
+            pdfcore_jbig2_encode(raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count,
+                                 Int32(buffer.width), Int32(buffer.height),
+                                 &page, &pageLength, &globals, &globalsLength)
+        }
+        guard status == PDFCORE_OK.rawValue, let page, let globals else { return nil }
+        return (Data(bytes: page, count: pageLength), Data(bytes: globals, count: globalsLength))
+    }
+
     /// Phase 3b – Zwei JBIG2-Bilder mit IDENTISCHEM Seitenstrom, aber
     /// VERSCHIEDENEN /JBIG2Globals-Strömen (aus den Bilevel-Fixtures
     /// abgeleitet). Globals sind kontextabhängig – der Dedup-Pass darf
@@ -670,11 +686,11 @@ enum PDFFixtures {
             let bufferA = BilevelBuffer(
                 width: pixels, height: rows,
                 data: bilevelPattern(width: pixels, height: rows, seed: 11)),
-            let encodedA = BilevelCodec.encodeJBIG2(bufferA),
+            let encodedA = symbolJBIG2(bufferA),
             let bufferB = BilevelBuffer(
                 width: pixels, height: rows,
                 data: bilevelPattern(width: pixels, height: rows, seed: 22)),
-            let encodedB = BilevelCodec.encodeJBIG2(bufferB),
+            let encodedB = symbolJBIG2(bufferB),
             !encodedA.globals.isEmpty, !encodedB.globals.isEmpty,
             encodedA.globals != encodedB.globals else {
             throw CocoaError(.fileWriteUnknown)

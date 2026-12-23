@@ -761,14 +761,14 @@ enum MRCPageRewriter {
                 kind: colorMask.mask.codec == .jbig2 ? 1 : 2,
                 isMask: true, components: 1,
                 width: descriptor.maskWidth, height: descriptor.maskHeight,
-                rect: nil, globals: colorMask.mask.globals,
+                rect: nil, globals: Data(),
                 data: colorMask.mask.data, fill: colorMask.fill))
         }
         entries.append(MRCEncoder.Bundle.Entry(
             kind: layers.mask.codec == .jbig2 ? 1 : 2,
             isMask: true, components: 1,
             width: descriptor.maskWidth, height: descriptor.maskHeight,
-            rect: nil, globals: layers.mask.globals,
+            rect: nil, globals: Data(),
             data: layers.mask.data))
         return MRCEncoder.Bundle.encode(entries)
     }
@@ -930,31 +930,14 @@ enum MRCPageRewriter {
                                  pixels: ImagePixelSource) -> Data? {
         if let solid = descriptor.flattenedForeground {
             // M1 rasters need the page's 1-bit mask (CGPDF) to regenerate;
-            // their ~10 KB payloads always stay in the CandidateStore.
+            // without their planned payload the original image stays.
             guard !solid.isDownsampledRaster else { return nil }
             return LayeredForegroundFlattener.encodeSolidPayload(
                 components: solid.components, red: solid.red, green: solid.green, blue: solid.blue)
         }
         guard let raster = pixels.decodedImage(for: resource),
-              let segmentation = MRCSegmenter.segment(raster) else { return nil }
-        let maskData: Data
-        let globals: Data
-        switch descriptor.maskCodec {
-        case .jbig2:
-            guard let encoded = BilevelCodec.encodeJBIG2(segmentation.mask) else {
-                return nil
-            }
-            maskData = encoded.page
-            globals = encoded.globals
-        case .ccittG4:
-            guard let encoded = BilevelCodec.encodeG4(segmentation.mask) else {
-                return nil
-            }
-            maskData = encoded
-            globals = Data()
-        }
-        let mask = MRCEncoder.maskEncoding(codec: descriptor.maskCodec,
-                                           data: maskData, globals: globals)
+              let segmentation = MRCSegmenter.segment(raster),
+              let mask = MRCEncoder.encodeMask(segmentation.mask) else { return nil }
         // A2 Stufe 2: dieselben Farbmasken wie in der Planung – stimmt ihre
         // Zahl nicht mit dem Deskriptor überein, ist das kein lieferbarer Plan.
         guard let colorMasks = MRCEncoder.encodeColorMasks(segmentation.colorMasks),

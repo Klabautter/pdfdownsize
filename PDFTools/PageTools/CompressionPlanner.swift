@@ -246,7 +246,6 @@ enum CompressionPlanner {
         }
 
         var actions: [ImageCompressionAction] = []
-        var artifacts = CompressionPlanArtifacts()
         var originalImageBytes = 0
         var classifications: [PDFObjectID: ResourceClassification] = [:]
         var candidateSets: [CandidateSet] = []
@@ -258,6 +257,7 @@ enum CompressionPlanner {
         // eigener Store wird wie bisher am Ende freigegeben (RAII).
         let ownedStore = externalStore == nil
         let store = externalStore ?? CandidateStore()
+        var artifacts = CompressionPlanArtifacts(store: store)
         // RAII: Nach der Wahl lebt nur der gewählte Payload in den
         // Planartefakten weiter – alles andere (Spill-Dateien inklusive)
         // wird hier freigegeben (eigener Store) bzw. vom Besitzer
@@ -518,12 +518,8 @@ enum CompressionPlanner {
             }
             actions.append(action)
 
-            if let payload = generated.payloadByCandidate[selected.id],
-               let data = store.data(for: payload) {
-                artifacts.store(data, for: resource.objectID)
-            }
-            if let globals = generated.globalsByCandidate[selected.id] {
-                artifacts.storeGlobals(globals, for: resource.objectID)
+            if let payload = generated.payloadByCandidate[selected.id] {
+                artifacts.set(payload, for: resource.objectID)
             }
             if let classification = generated.classification {
                 classifications[resource.objectID] = classification
@@ -1023,7 +1019,7 @@ enum CompressionPlanner {
             // V2-3c (§9.10): CCITT-EINGÄNGE sind dekodierbar (eigener
             // Fax-Shim, DecodeParms-Katalog in der Pixelquelle geprüft).
             // Sie nehmen damit am Bilevel-Race teil – genau der §9.10-
-            // Kandidatenraum KEEP / G4 / JBIG2 lossless. Die Capability-
+            // Kandidatenraum KEEP / G4 / JBIG2 „generic region“. Die Capability-
             // Sperre für CCITTFaxDecode bleibt trotzdem bestehen: Sie
             // schützt nur die regulären (resamplenden) Pfade; ein
             // trueBilevel-Bild kehrt in Schritt 0 VOR der Capability
@@ -1040,7 +1036,7 @@ enum CompressionPlanner {
         return kind == .none ? nil : kind
     }
 
-    /// KEEP vs. CCITT G4 vs. lossless JBIG2 – kleinster bitidenter Kandidat
+    /// KEEP vs. CCITT G4 vs. JBIG2 „generic region“ – kleinster bitidenter Kandidat
     /// gewinnt, Gleichstand geht an den früher geprüften (G4 vor JBIG2,
     /// Interop-Vorzug). Jeder Kandidat wird DEKODIERT und bitidentisch gegen
     /// den Ausgangspuffer geprüft; wer auch nur ein Bit verliert, fliegt
@@ -1059,11 +1055,10 @@ enum CompressionPlanner {
     static func bilevelRace(buffer: BilevelBuffer,
                             resource: PDFImageResource,
                             pixels: ImagePixelSource)
-        -> (ImageCompressionAction, Data?, Data?) {
+        -> (ImageCompressionAction, Data?) {
         let objectID = resource.objectID
         let original = resource.encodedByteCount
-        var best: (action: ImageCompressionAction, payload: Data,
-                   globals: Data?, size: Int)?
+        var best: (action: ImageCompressionAction, payload: Data)?
         var gateRejected = false
 
         // Kandidat 1: CCITT G4. Verlustfrei-Nachweis über den Rückweg durch
@@ -1074,8 +1069,7 @@ enum CompressionPlanner {
                 // Zweitlauf-Schutz: byteidentischer Re-Encode = eigener
                 // Output. KEEP ohne Kandidaten (dokumentiert oben).
                 return (.keep(objectID: objectID, reason: .noSizeBenefit,
-                              originalEncodedBytes: original),
-                        nil, nil)
+                              originalEncodedBytes: original), nil)
             }
             if original < 0 || g4.count < original {
                 if let back = BilevelCodec.decodeG4(g4,
@@ -1085,32 +1079,26 @@ enum CompressionPlanner {
                     best = (.ccittG4(objectID: objectID,
                                      originalEncodedBytes: original,
                                      expectedEncodedBytes: g4.count),
-                            g4, nil, g4.count)
+                            g4)
                 } else {
                     gateRejected = true
                 }
             }
         }
 
-        // Generic JBIG2 comes first. The generic region is exact for every
-        // bitmap and won almost every bilevel image in the 16-document trace.
-        // Symbol JBIG2 still races as a fallback when neither G4 nor generic
-        // JBIG2 beats the original.
-        if let generic = BilevelCodec.encodeJBIG2Generic(buffer) {
-            if tryJBIG2(page: generic, globals: Data(), size: generic.count,
-                        buffer: buffer, objectID: objectID, original: original,
-                        best: &best) {
-                gateRejected = true
-            }
-        }
-
-        // Kandidat 2: lossless JBIG2 symbol pass, behind the render gate
-        // (fallback only when generic/G4 did not already beat the original).
-        if best == nil, let jbig2 = BilevelCodec.encodeJBIG2(buffer) {
-            let size = jbig2.page.count + jbig2.globals.count
-            if tryJBIG2(page: jbig2.page, globals: jbig2.globals, size: size,
-                        buffer: buffer, objectID: objectID, original: original,
-                        best: &best) {
+        // Kandidat 2: JBIG2 „generic region“ – kodiert das exakte Bitmap.
+        // Die Symbolfassung (ähnliche Zeichen teilen sich ein Muster) schreibt
+        // Krimp nicht, auch nicht verlustfrei (docs/fehlerlisten/pdf-schwarzweiss.md).
+        let limit = best?.payload.count ?? (original < 0 ? Int.max : original)
+        if let generic = BilevelCodec.encodeJBIG2Generic(buffer), generic.count < limit {
+            if let rendered = BilevelRenderGate.decodedBuffer(page: generic,
+                                                              width: buffer.width,
+                                                              height: buffer.height),
+               rendered.bitIdentical(to: buffer) {
+                best = (.jbig2(objectID: objectID,
+                               originalEncodedBytes: original,
+                               expectedEncodedBytes: generic.count), generic)
+            } else {
                 gateRejected = true
             }
         }
@@ -1120,36 +1108,9 @@ enum CompressionPlanner {
             // einen kleineren verworfen.
             let reason: KeepReason = gateRejected ? .bilevelGateFailed : .noSizeBenefit
             return (.keep(objectID: objectID, reason: reason,
-                          originalEncodedBytes: original), nil, nil)
+                          originalEncodedBytes: original), nil)
         }
-        return (winner.action, winner.payload, winner.globals)
-    }
-
-    /// Nimmt einen JBIG2-Kandidaten in den Race auf, wenn er kleiner ist als
-    /// das Original und der bisher beste Kandidat (Gleichstand gewinnt der
-    /// frühere – G4 bzw. der zuerst geprüfte JBIG2-Pfad). Liefert `true`,
-    /// wenn ein größerer Kandidat am Gate gescheitert ist (für KeepReason).
-    private static func tryJBIG2(page: Data, globals: Data, size: Int,
-                                 buffer: BilevelBuffer, objectID: PDFObjectID,
-                                 original: Int,
-                                 best: inout (action: ImageCompressionAction,
-                                              payload: Data, globals: Data?,
-                                              size: Int)?) -> Bool {
-        let originalLimit = original < 0 ? Int.max : original
-        let limit = best.map { min($0.size, originalLimit) } ?? originalLimit
-        guard size < limit else { return false }
-        guard let rendered = BilevelRenderGate.decodedBuffer(
-                page: page,
-                globals: globals.isEmpty ? nil : globals,
-                width: buffer.width, height: buffer.height),
-              rendered.bitIdentical(to: buffer) else {
-            return true
-        }
-        best = (.jbig2(objectID: objectID,
-                       originalEncodedBytes: original,
-                       expectedEncodedBytes: size),
-                page, globals.isEmpty ? nil : globals, size)
-        return false
+        return (winner.action, winner.payload)
     }
 
     // MARK: - Zielgröße

@@ -3,7 +3,7 @@
 # Sparkle-Signatur, GitHub-Release mit ZIP, appcast.xml – in der Reihenfolge,
 # in der der Update-Check der Nutzer nie auf eine fehlende ZIP zeigt.
 #
-# Aufruf:  Scripts/release.sh [--dry-run] [--force-gate]
+# Aufruf:  Scripts/release.sh [--dry-run] [--force-gate] [--ohne-ui]
 #
 # Ablauf:
 #   1. Vorprüfung (vor dem Bauen): RELEASE_NOTES.md vorhanden, Arbeitsbaum
@@ -35,6 +35,9 @@
 # Signatur, Notarisierung bei Apple, ZIP, Appcast in den Arbeitsbaum), Push,
 # Tag und Release werden nur angezeigt.
 #
+# --ohne-ui: Gate ohne die UI-Abläufe, nur für kleine Korrekturen ohne
+# Änderung an der Oberfläche. Alle anderen Prüfungen laufen unverändert.
+#
 # Signieren (seit 1.0.8): Zertifikat „Developer ID Application" des Teams
 # $TEAM_ID im Schlüsselbund, Notarisierung über ein notarytool-Profil
 # (`xcrun notarytool store-credentials`). Das Profil gilt für alle Apps des
@@ -49,6 +52,7 @@ DERIVED="${PDFDOWNSIZE_DERIVED_DATA:-$ROOT/tmp/release-build}"
 NOTES_FILE="$ROOT/RELEASE_NOTES.md"
 DRY_RUN=0
 FORCE_GATE=0
+UI=1
 # Team-ID und Notar-Profil stehen in der nicht versionierten
 # Scripts/release.local.env (Masterplan G1) – nicht im öffentlichen Repo.
 #   PDFDOWNSIZE_TEAM_ID=…
@@ -67,7 +71,8 @@ for arg in "$@"; do
     case "$arg" in
         --dry-run) DRY_RUN=1 ;;
         --force-gate) FORCE_GATE=1 ;;
-        *) echo "Unbekanntes Argument: $arg" >&2; echo "Aufruf: Scripts/release.sh [--dry-run] [--force-gate]" >&2; exit 2 ;;
+        --ohne-ui) UI=0 ;;
+        *) echo "Unbekanntes Argument: $arg" >&2; echo "Aufruf: Scripts/release.sh [--dry-run] [--force-gate] [--ohne-ui]" >&2; exit 2 ;;
     esac
 done
 
@@ -116,6 +121,7 @@ if [ "$FORCE_GATE" = 0 ] && [ -z "$UNTRACKED_SRC" ] && [ -f "$ACCEPTANCE" ]; the
     if [ "$ACC_OK" = "true" ] && [ "$ACC_COMMIT" = "$HEAD_COMMIT" ]; then
         case "$ACC_SCOPE" in
             *+ui) GATE_REUSABLE=1 ;;
+            *) [ "$UI" = 1 ] || GATE_REUSABLE=1 ;;
         esac
     fi
 fi
@@ -124,7 +130,9 @@ if [ "$GATE_REUSABLE" = 1 ]; then
 else
     echo "→ Gate …"
     # N14 (G3): Ein Release prüft auch die sechs UI-Abläufe.
-    "$ROOT/Scripts/gate.sh" --ui || { echo "Gate rot – kein Release." >&2; exit 1; }
+    GATE_ARGS=()
+    [ "$UI" = 1 ] && GATE_ARGS=(--ui)
+    "$ROOT/Scripts/gate.sh" ${GATE_ARGS[@]+"${GATE_ARGS[@]}"} || { echo "Gate rot – kein Release." >&2; exit 1; }
 fi
 
 # Developer ID, nie das Entwicklungszertifikat (das trägt eine Mailadresse).

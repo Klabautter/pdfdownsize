@@ -56,7 +56,7 @@ import Foundation
                                   candidate: CandidateID("flate-9-0"),
                                   kind: .flate(target: PixelSize(width: 16, height: 16),
                                                grayscale: false, predictor: true))
-        guard case .file(let url, _) = payload else {
+        guard case .file(let url, _, _) = payload else {
             Issue.record("Test braucht eine Spill-Datei")
             return
         }
@@ -112,7 +112,7 @@ import Foundation
             let payload = store.payload(for: CandidateID("jpeg-\(i)-0"),
                                         resource: PDFObjectID(
                                             objectNumber: 100 + i, generation: 0))
-            guard case .file(let url, _)? = payload else {
+            guard case .file(let url, _, _)? = payload else {
                 Issue.record("Payload \(i) sollte gespillt sein")
                 continue
             }

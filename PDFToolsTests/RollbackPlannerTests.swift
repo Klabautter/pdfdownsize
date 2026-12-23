@@ -227,7 +227,7 @@ import PDFKit
         let findings = [Self.textFinding(pages: [2])]
         var execution = CompressionExecutor.Result(
             outputURL: URL(fileURLWithPath: "/dev/null"), replacedImages: 0,
-            skippedImages: 0, rejectedByBridge: [])
+            skippedImages: 0, rejectedByBridge: [], keptUnverified: [])
         execution.removedUnusedFonts = 1
 
         let overrides = RollbackPlanner.passLevelOverrides(
@@ -249,7 +249,7 @@ import PDFKit
         let plan = Self.plan()
         let execution = CompressionExecutor.Result(
             outputURL: URL(fileURLWithPath: "/dev/null"), replacedImages: 0,
-            skippedImages: 0, rejectedByBridge: [])
+            skippedImages: 0, rejectedByBridge: [], keptUnverified: [])
         // Kein Pass lief → keine Bauch-Attribution.
         let overrides = RollbackPlanner.passLevelOverrides(
             for: [Self.textFinding(pages: [2])], plan: plan, execution: execution)

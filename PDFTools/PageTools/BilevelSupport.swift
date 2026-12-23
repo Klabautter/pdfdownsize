@@ -4,7 +4,8 @@ import AppKit
 import PDFKit
 import pdfcore
 
-/// Phase 2b (Roadmap) – Bilevel-Pfad: CCITT G4 + lossless JBIG2.
+/// Phase 2b (Roadmap) – Bilevel-Pfad: CCITT G4 + JBIG2 „generic region“.
+/// Die Symbolfassung von JBIG2 schreibt Krimp nicht (Entscheidung 2026-12-23).
 ///
 /// Durchgehende Pixelfolge aller Puffer dieser Datei: **Bit 1 = schwarz
 /// (Tinte), Bit 0 = weiss**, MSB-first je Zeile, Zeilenlänge
@@ -190,40 +191,6 @@ enum BilevelCodec {
         return Data(bytes: allocated, count: outLen)
     }
 
-    /// Lossless JBIG2 über den Symbolpfad (Refinement im Shim hart aus).
-    /// Globals können leer sein, wenn kein Symbol-Dictionary entstanden ist.
-    static func encodeJBIG2(_ buffer: BilevelBuffer)
-        -> (page: Data, globals: Data)? {
-        var pageOut: UnsafeMutablePointer<UInt8>?
-        var pageLen = 0
-        var globalsOut: UnsafeMutablePointer<UInt8>?
-        var globalsLen = 0
-        let status: Int32 = buffer.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int32 in
-            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                return Int32(PDFCORE_ERR_INTERNAL.rawValue)
-            }
-            return pdfcore_jbig2_encode(base, raw.count,
-                                        Int32(buffer.width), Int32(buffer.height),
-                                        &pageOut, &pageLen,
-                                        &globalsOut, &globalsLen)
-        }
-        guard status == PDFCORE_OK.rawValue, let pagePtr = pageOut, pageLen > 0 else {
-            if let pagePtr = pageOut { free(pagePtr) }
-            if let globalsPtr = globalsOut { free(globalsPtr) }
-            return nil
-        }
-        defer { free(pagePtr) }
-        let page = Data(bytes: pagePtr, count: pageLen)
-        let globals: Data
-        if let globalsPtr = globalsOut, globalsLen > 0 {
-            globals = Data(bytes: globalsPtr, count: globalsLen)
-            free(globalsPtr)
-        } else {
-            globals = Data()
-        }
-        return (page, globals)
-    }
-
     /// Lossless JBIG2 über die generische Region – reine Entropiekodierung
     /// des exakten Bitmaps, konstruktiv verlustfrei, ohne Symbol-Dict und
     /// damit ohne Globals.
@@ -259,11 +226,9 @@ enum BilevelRenderGate {
     /// Rendert das 1-Bit-/DeviceGray-Raster direkt in einen 8-Bit-Graupuffer
     /// (4× weniger Speicherbandbreite als RGBA, ohne AppKit-Wrapper) und
     /// vergleicht mit exakt derselben 0,5-Schwelle (`gray < 128` ⇔ `g/255 < 0,5`).
-    static func decodedBuffer(page: Data, globals: Data?,
-                              width: Int, height: Int) -> BilevelBuffer? {
+    static func decodedBuffer(page: Data, width: Int, height: Int) -> BilevelBuffer? {
         guard width > 0, height > 0,
               let document = PDFDocument(data: gatePDF(page: page,
-                                                       globals: globals,
                                                        width: width,
                                                        height: height)),
               let pdfPage = document.page(at: 0) else { return nil }
@@ -330,17 +295,12 @@ enum BilevelRenderGate {
         return BilevelBuffer(width: width, height: height, data: data)
     }
 
-    private static func gatePDF(page: Data, globals: Data?,
-                                width: Int, height: Int) -> Data {
+    private static func gatePDF(page: Data, width: Int, height: Int) -> Data {
         var builder = RawPDFBuilder()
         let pages = builder.reserveNumber()
-        var imageDict = "/Type/XObject/Subtype/Image/Width \(width)"
+        let imageDict = "/Type/XObject/Subtype/Image/Width \(width)"
             + "/Height \(height)/BitsPerComponent 1/ColorSpace/DeviceGray"
             + "/Filter/JBIG2Decode"
-        if let globals, !globals.isEmpty {
-            let globalsObject = builder.addStream(dictionary: "", data: globals)
-            imageDict += "/DecodeParms<</JBIG2Globals \(globalsObject) 0 R>>"
-        }
         let image = builder.addStream(dictionary: imageDict, data: page)
         let content = builder.addStream(
             dictionary: "",

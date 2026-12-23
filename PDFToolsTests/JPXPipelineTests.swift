@@ -380,7 +380,7 @@ import PDFKit
         // Isolate executor recomputation from production quality selection,
         // which correctly rejects the fine-bar downsampling above.
         let options = CompressionOptions(image: .small)
-        let (action, _) = CompressionPlanner.planLosslessResize(
+        let (action, planned) = CompressionPlanner.planLosslessResize(
             resource: resource, image: reduced,
             target: PixelSize(width: 49, height: 37), grayscale: true)
         let plan = CompressionPlan(
@@ -391,8 +391,16 @@ import PDFKit
             compatibilityPolicy: options.compatibilityPolicy,
             originalImageBytes: resource.encodedByteCount,
             originalDocumentBytes: Int(Compressor.fileSize(of: input)))
+        // Nur die Prüfsumme vormerken: Der Executor muss neu kodieren und
+        // genau die geplanten Bytes treffen.
+        let plannedBytes = try #require(planned)
+        var artifacts = CompressionPlanArtifacts(store: CandidateStore())
+        artifacts.set(.regenerable(CandidateRecipe(
+            resourceID: CandidateSet.resourceID(for: resource.objectID), candidateID: "test",
+            kindSummary: "flate", pixelCount: 0, estimatedBytes: plannedBytes.count,
+            sha256: FileDigest.sha256(plannedBytes))), for: resource.objectID)
         let execution = try CompressionExecutor.execute(
-            plan: plan, artifacts: CompressionPlanArtifacts(), document: sourceCore,
+            plan: plan, artifacts: artifacts, document: sourceCore,
             pixels: source, resources: [resource], outputURL: out)
         #expect(execution.replacedImages == 1)
 

@@ -209,7 +209,6 @@ enum ImageCompressionAction: Hashable, Codable, Sendable {
     }
 
     /// Erwartete Streamgröße nach Ausführung; nil, wenn das Bild bleibt.
-    /// JBIG2 zählt Seitenstrom plus Globals – beide Objekte belegen Bytes.
     var expectedEncodedBytes: Int? {
         switch self {
         case .keep: return nil
@@ -348,61 +347,30 @@ struct CompressionPlan: Equatable, Codable, Sendable {
 
 // MARK: - Zwischenartefakte
 
-/// Die beim Planen bereits erzeugten JPEG-Daten.
+/// Die beim Planen erzeugten UND geprüften Bilddaten des jeweils gewählten
+/// Kandidaten.
 ///
 /// Sie sind bewusst NICHT Teil des `CompressionPlan`: Der Plan bleibt ein
-/// serialisierbares Entscheidungsdokument, die Artefakte sind flüchtig. Der
-/// Executor benutzt sie, wenn er sie hat, und kodiert sonst mit exakt den
-/// Planparametern neu – das Ergebnis ist in beiden Fällen dasselbe.
+/// serialisierbares Entscheidungsdokument, die Artefakte sind flüchtig. Hier
+/// steht nur der Verweis; die Bytes liegen im `CandidateStore` (RAM-Grenze,
+/// darüber Datei). Fehlen sie dort, kodiert der Executor neu und setzt das
+/// Ergebnis nur ein, wenn es Byte für Byte dem Geplanten gleicht.
 struct CompressionPlanArtifacts {
-    /// Obergrenze des Zwischenspeichers.
-    ///
-    /// Der Cache ist eine reine Beschleunigung: Was er nicht vorhält, kodiert
-    /// der Executor mit exakt denselben Planparametern neu – das Ergebnis ist
-    /// identisch. Ohne Grenze hielte ein 300-Seiten-Scan dagegen jedes
-    /// re-kodierte Bild gleichzeitig im Speicher.
-    static let budgetBytes = 64 * 1024 * 1024
+    private let store: CandidateStore
+    private var payloads: [PDFObjectID: CandidatePayload] = [:]
 
-    private var payloads: [PDFObjectID: Data] = [:]
-    /// Phase 2b – /JBIG2Globals je Bildobjekt (gehört zum JBIG2-Kandidaten
-    /// und wird vom Executor als eigenes Objekt anlegen lassen).
-    private var jbig2Globals: [PDFObjectID: Data] = [:]
-    private(set) var totalBytes = 0
-    /// Wie viele Bilder wegen des Budgets nicht zwischengespeichert wurden –
-    /// sichtbar in Reports, damit „warum ist das langsam?" beantwortbar ist.
-    private(set) var droppedPayloads = 0
+    init(store: CandidateStore) { self.store = store }
 
-    init() {}
-
-    mutating func store(_ data: Data, for objectID: PDFObjectID) {
-        guard totalBytes + data.count <= Self.budgetBytes else {
-            droppedPayloads += 1
-            return
-        }
-        if let existing = payloads.updateValue(data, forKey: objectID) {
-            totalBytes -= existing.count
-        }
-        totalBytes += data.count
-    }
-
-    /// Globals zusätzlich zum Seitenstrom; beides zählt ins Budget.
-    mutating func storeGlobals(_ data: Data, for objectID: PDFObjectID) {
-        guard !data.isEmpty else { return }
-        guard totalBytes + data.count <= Self.budgetBytes else {
-            droppedPayloads += 1
-            return
-        }
-        if let existing = jbig2Globals.updateValue(data, forKey: objectID) {
-            totalBytes -= existing.count
-        }
-        totalBytes += data.count
+    mutating func set(_ payload: CandidatePayload, for objectID: PDFObjectID) {
+        payloads[objectID] = payload
     }
 
     func payload(for objectID: PDFObjectID) -> Data? {
-        payloads[objectID]
+        payloads[objectID].flatMap(store.data(for:))
     }
 
-    func globals(for objectID: PDFObjectID) -> Data? {
-        jbig2Globals[objectID]
+    /// Ob neu erzeugte Bytes genau die beim Planen geprüften sind.
+    func isPlanned(_ data: Data, for objectID: PDFObjectID) -> Bool {
+        payloads[objectID]?.matches(data) ?? false
     }
 }

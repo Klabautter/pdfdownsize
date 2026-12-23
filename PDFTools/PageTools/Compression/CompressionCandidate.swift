@@ -74,7 +74,7 @@ struct MRCCandidateDescriptor: Hashable, Codable, Sendable {
 
 /// Kodierung der Vordergrund-Maske (§13.6) – beide verlustfrei.
 enum MRCMaskCodec: String, Codable, Sendable {
-    /// Lossless JBIG2 (Refinement im Shim hart aus), Symbolpfad mit Globals.
+    /// JBIG2 „generic region“, bitgleich und ohne Globals.
     case jbig2
     /// CCITT G4 – verifizierter Fallback, wenn das JBIG2-Render-Gate die
     /// Bitidentität nicht bestätigt.

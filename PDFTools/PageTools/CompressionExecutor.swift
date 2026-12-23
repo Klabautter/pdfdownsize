@@ -23,6 +23,9 @@ enum CompressionExecutor {
         /// Bilder, deren Ersetzung die Bridge abgelehnt hat. > 0 ist ein Fehler
         /// im Plan, kein tolerierbarer Zustand – deshalb wird er gemeldet.
         let rejectedByBridge: [PDFObjectID]
+        /// Bilder, die im Original bleiben, weil die beim Planen geprüften
+        /// Bytes weder vorlagen noch gleich neu entstanden.
+        let keptUnverified: [PDFObjectID]
         /// Verweise, die auf ein bereits vorhandenes, bitgleiches Bild
         /// umgehängt wurden.
         var mergedDuplicateImages: Int = 0
@@ -100,7 +103,7 @@ enum CompressionExecutor {
         var bytesSavedLosslessResize: Int = 0
         /// V2-3b – Exact-Palette-Ersatz (§9.6, verlustfrei).
         var bytesSavedIndexed: Int = 0
-        /// CCITT G4 + verlustfreies JBIG2.
+        /// CCITT G4 + JBIG2 „generic region“.
         var bytesSavedBilevel: Int = 0
         var bytesSavedCMYK: Int = 0
         /// Phase V2-7 – MRC-Seitenbündel (§13): Original-Raster gegen
@@ -176,6 +179,7 @@ enum CompressionExecutor {
         var cmykReencoded = 0
         var mrcPages = 0
         var rejected: [PDFObjectID] = []
+        var keptUnverified: [PDFObjectID] = []
         // Phase V2-9 (§15.6) – Ergebnis des Single-Write-Pfads (Telemetrie).
         var singleWriteUsed = false
         let transformable = plan.transformedActions
@@ -201,11 +205,12 @@ enum CompressionExecutor {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
 
-            let (payload, globals) = try payloadData(for: action,
-                                                     resource: resource,
-                                                     artifacts: artifacts,
-                                                     pixels: pixels,
-                                                     backend: plan.jpegBackend)
+            guard let payload = plannedPayload(for: action, resource: resource,
+                                               artifacts: artifacts, pixels: pixels,
+                                               backend: plan.jpegBackend) else {
+                keptUnverified.append(action.objectID)
+                return
+            }
 
             do {
                 switch action {
@@ -273,11 +278,10 @@ enum CompressionExecutor {
                                                    width: resource.width,
                                                    height: resource.height)
                 case .jbig2(let objectID, _, _):
-                    // Globals legt die Bridge als eigenes indirektes
-                    // Stream-Objekt an und verdrahtet /JBIG2Globals.
+                    // „Generic region“ braucht keine Globals.
                     try document.replaceImageJBIG2(objectID: objectID,
                                                    pageData: payload,
-                                                   globalsData: globals ?? Data(),
+                                                   globalsData: Data(),
                                                    width: resource.width,
                                                    height: resource.height)
                 case .bilevelResampled(let objectID, let target, let codec, _, _):
@@ -286,7 +290,7 @@ enum CompressionExecutor {
                                                        width: target.width, height: target.height)
                     } else {
                         try document.replaceImageJBIG2(objectID: objectID, pageData: payload,
-                                                       globalsData: globals ?? Data(),
+                                                       globalsData: Data(),
                                                        width: target.width, height: target.height)
                     }
                 case .mrc(_, let descriptor, _, _):
@@ -725,6 +729,7 @@ enum CompressionExecutor {
                       replacedImages: replaced,
                       skippedImages: plan.keptActions.count,
                       rejectedByBridge: rejected,
+                      keptUnverified: keptUnverified,
                       mergedDuplicateImages: mergedImages,
                       failedPasses: failedPasses,
                       repackedImages: repacked,
@@ -856,18 +861,26 @@ enum CompressionExecutor {
     /// Snapshot-Gate-Pass (`subsetGatePasses`/`applyFontSubsetting`) ist mit
     /// dem V2-Cutover entfernt (§4.18).
 
-    /// Liefert die Bytes für eine Aktion: bevorzugt die beim Planen erzeugten,
-    /// sonst deterministisch aus denselben Planparametern neu kodiert.
-    /// JBIG2-Aktionen tragen zusätzlich die Globals (oder nil).
-    private static func payloadData(for action: ImageCompressionAction,
-                                    resource: PDFImageResource,
-                                    artifacts: CompressionPlanArtifacts,
-                                    pixels: ImagePixelSource,
-                                    backend: JPEGBackend) throws -> (Data, Data?) {
-        if let cached = artifacts.payload(for: action.objectID) {
-            return (cached, artifacts.globals(for: action.objectID))
-        }
+    /// Die beim Planen geprüften Bytes einer Aktion. Fehlen sie, wird neu
+    /// kodiert und Byte für Byte mit dem Plan verglichen; `nil` heißt: kein
+    /// geprüftes Ergebnis, das Originalbild bleibt.
+    private static func plannedPayload(for action: ImageCompressionAction,
+                                       resource: PDFImageResource,
+                                       artifacts: CompressionPlanArtifacts,
+                                       pixels: ImagePixelSource,
+                                       backend: JPEGBackend) -> Data? {
+        if let planned = artifacts.payload(for: action.objectID) { return planned }
+        guard let data = try? regeneratedPayload(for: action, resource: resource,
+                                                 pixels: pixels, backend: backend),
+              artifacts.isPlanned(data, for: action.objectID) else { return nil }
+        return data
+    }
 
+    /// Kodiert eine Aktion deterministisch aus denselben Planparametern neu.
+    private static func regeneratedPayload(for action: ImageCompressionAction,
+                                           resource: PDFImageResource,
+                                           pixels: ImagePixelSource,
+                                           backend: JPEGBackend) throws -> Data {
         // Phase 2b – Bilevel deterministisch neu erzeugen: dieselbe
         // Pufferherleitung wie beim Planen, dann derselbe Kodierer.
         switch action {
@@ -879,12 +892,12 @@ enum CompressionExecutor {
                 guard let data = BilevelCodec.encodeG4(buffer) else {
                     throw ExecutionError.payloadUnavailable(action.objectID)
                 }
-                return (data, nil)
+                return data
             }
-            guard let encoded = BilevelCodec.encodeJBIG2(buffer) else {
+            guard let data = BilevelCodec.encodeJBIG2Generic(buffer) else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (encoded.page, encoded.globals)
+            return data
         case .bilevelResampled(_, let target, let codec, _, _):
             guard let ratio = BilevelResampling.ratio(sourceWidth: resource.width,
                                                       sourceHeight: resource.height, target: target),
@@ -892,13 +905,11 @@ enum CompressionExecutor {
                   let reduced = BilevelResampling.reduce(buffer, ratio: ratio)?.buffer else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            if codec == .ccittG4, let data = BilevelCodec.encodeG4(reduced) {
-                return (data, nil)
-            }
-            guard codec == .jbig2, let encoded = BilevelCodec.encodeJBIG2(reduced) else {
+            guard let data = codec == .ccittG4 ? BilevelCodec.encodeG4(reduced)
+                                               : BilevelCodec.encodeJBIG2Generic(reduced) else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (encoded.page, encoded.globals)
+            return data
         case .mrc(_, let descriptor, _, _):
             // Phase V2-7 – Bundle deterministisch regenerieren (dieselbe
             // Segmentierung + Kodierung wie in der Planung), wenn die
@@ -908,7 +919,7 @@ enum CompressionExecutor {
             else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (bundle, nil)
+            return bundle
         default:
             break
         }
@@ -921,7 +932,7 @@ enum CompressionExecutor {
                                                      pixels: pixels) else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (data, nil)
+            return data
         }
 
         // Die Komponentenzahl muss hier DIESELBE sein wie beim Planen –
@@ -946,7 +957,7 @@ enum CompressionExecutor {
                                                        backend: backend) else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (data, nil)
+            return data
         case .cmykJpegReencode(_, _, let quality, _, _):
             // Phase 6C – derselbe deterministische Umlauf wie beim Planen:
             // CMYK-Resample (oben), 4-Kanal-Pixelbuffer, YCCK-Kodierer des
@@ -960,7 +971,7 @@ enum CompressionExecutor {
                                                     quality: quality) else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (data, nil)
+            return data
         case .losslessResize(_, _, _, _, _, let predictor):
             // Deterministische Rekodierung wie beim Planen: derselbe Race –
             // Predictor-Entscheidung steht in der Aktion, Bytes sind damit
@@ -974,13 +985,13 @@ enum CompressionExecutor {
                     display, components: components) else {
                     throw ExecutionError.payloadUnavailable(action.objectID)
                 }
-                return (data, nil)
+                return data
             }
             guard let raw = ImageResampler.rawBitmap(display, components: components),
                   let data = ImageProcessor.flateBest(raw) else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (data, nil)
+            return data
         case .indexed(_, let target, _, let paletteComponents, _, _, _, let quantized, let dithered):
             // V2-3b – deterministischer Neuaufbau wie beim Planen: dieselbe
             // Pixelherleitung (oben), derselbe Scan aus EINEM Lauf, damit
@@ -998,13 +1009,13 @@ enum CompressionExecutor {
                           resized, dither: dithered, errorGate: .planned) else {
                     throw ExecutionError.payloadUnavailable(action.objectID)
                 }
-                return (encoded.indexStream, nil)
+                return encoded.indexStream
             }
             guard case .success(let encoded) = PaletteOptimizer.encodeExact(
                 resized, components: paletteComponents) else {
                 throw ExecutionError.payloadUnavailable(action.objectID)
             }
-            return (encoded.indexStream, nil)
+            return encoded.indexStream
         case .keep, .ccittG4, .jbig2, .bilevelResampled, .mrc:
             // .mrc wurde im Bilevel-Zweig oben behandelt (Regeneration) und
             // ist nur hier gelistet, damit der switch vollständig bleibt.

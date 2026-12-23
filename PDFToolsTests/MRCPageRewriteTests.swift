@@ -261,6 +261,15 @@ import CoreGraphics
                 ctx.fill(CGRect(x: col, y: row, width: 12, height: 20))
             }
         }
+        // Leichtes Papierrauschen: Ohne es ist die Seite verlustfrei kleiner
+        // als jede MRC-Fassung, und der Test prüfte den falschen Pfad.
+        let px = try #require(ctx.data).assumingMemoryBound(to: UInt8.self)
+        var state: UInt32 = 1
+        for i in 0..<(h * ctx.bytesPerRow / 4) where px[i * 4] > 128 {
+            state = state &* 1_664_525 &+ 1_013_904_223
+            let value = px[i * 4] - 2 + UInt8(state >> 24) % 5
+            (px[i * 4], px[i * 4 + 1], px[i * 4 + 2]) = (value, value, value)
+        }
         let sourceImage = try #require(ctx.makeImage())
 
         // 1) Direktprüfung: `reconstructBackground` reicht das angehängte Quellprofil weiter.

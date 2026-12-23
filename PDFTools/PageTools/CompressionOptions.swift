@@ -226,7 +226,7 @@ enum JPEGQualityPolicy: Equatable, Codable, Sendable {
 /// werden. Die Option kennt kein Codec-Vokabular: Sie steuert nur, ob der
 /// Bilevel-Pfad überhaupt laufen darf.
 enum BilevelPolicy: String, Codable, Sendable, CaseIterable {
-    /// Candidate Race KEEP vs. CCITT G4 vs. lossless JBIG2. Gewinnt nur,
+    /// Candidate Race KEEP vs. CCITT G4 vs. JBIG2 „generic region“. Gewinnt nur,
     /// was das Bitidentitäts-Gate besteht UND kleiner ist als das Original.
     case auto
     /// Bilevel-Bilder bleiben unangetastet (1-bit war dafür vorher ohnehin

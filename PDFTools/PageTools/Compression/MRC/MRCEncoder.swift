@@ -63,27 +63,20 @@ enum MRCEncoder {
     struct MaskEncoding {
         let codec: MRCMaskCodec
         let data: Data
-        let globals: Data
-        var totalBytes: Int { data.count + globals.count }
+        var totalBytes: Int { data.count }
     }
 
-    /// Lossless-Maske: Symbol-JBIG2, generisches JBIG2 und CCITT G4 treten
+    /// Lossless-Maske: JBIG2 „generic region“ und CCITT G4 treten
     /// gegeneinander an (kleinster zuerst). JBIG2 wird über PDFKit (echter
     /// Dekodierer) bitidentisch rückgeprüft, G4 über libtiff – das erste
     /// bitidentisch bestandene Verfahren gewinnt. Kein Lossy-JBIG2 (§13.11).
     static func encodeMask(_ mask: BilevelBuffer) -> MaskEncoding? {
         var candidates: [MaskEncoding] = []
-        if let jbig2 = BilevelCodec.encodeJBIG2(mask) {
-            candidates.append(MaskEncoding(codec: .jbig2, data: jbig2.page,
-                                           globals: jbig2.globals))
-        }
         if let generic = BilevelCodec.encodeJBIG2Generic(mask) {
-            candidates.append(MaskEncoding(codec: .jbig2, data: generic,
-                                           globals: Data()))
+            candidates.append(MaskEncoding(codec: .jbig2, data: generic))
         }
         if let g4 = BilevelCodec.encodeG4(mask) {
-            candidates.append(MaskEncoding(codec: .ccittG4, data: g4,
-                                           globals: Data()))
+            candidates.append(MaskEncoding(codec: .ccittG4, data: g4))
         }
         candidates.sort { $0.totalBytes < $1.totalBytes }
         for candidate in candidates {
@@ -91,7 +84,6 @@ enum MRCEncoder {
             case .jbig2:
                 let rendered = BilevelRenderGate.decodedBuffer(
                     page: candidate.data,
-                    globals: candidate.globals.isEmpty ? nil : candidate.globals,
                     width: mask.width, height: mask.height)
                 if let rendered, rendered.bitIdentical(to: mask) {
                     return candidate
@@ -106,12 +98,6 @@ enum MRCEncoder {
             }
         }
         return nil
-    }
-
-    /// Masken-Kodierung aus bereits kodierten Bytes (Executor-Regeneration).
-    static func maskEncoding(codec: MRCMaskCodec, data: Data,
-                             globals: Data) -> MaskEncoding {
-        MaskEncoding(codec: codec, data: data, globals: globals)
     }
 
     // MARK: Layer je Stufe

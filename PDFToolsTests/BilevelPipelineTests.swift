@@ -64,7 +64,7 @@ import PDFKit
                                 "JBIG2-Generic-Encode fehlgeschlagen")
 
         let rendered = try #require(
-            BilevelRenderGate.decodedBuffer(page: page, globals: nil,
+            BilevelRenderGate.decodedBuffer(page: page,
                                             width: buffer.width,
                                             height: buffer.height),
             "PDFKit konnte den JBIG2-Kandidaten nicht dekodieren")
