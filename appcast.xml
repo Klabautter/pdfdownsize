@@ -5,16 +5,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <title>PDFdownsize</title>
     <link>https://github.com/Klabautter/pdfdownsize</link>
     <item>
-      <title>Version 1.3.0</title>
-      <pubDate>Mon, 07 Dec 2026 18:25:40 +0000</pubDate>
-      <sparkle:version>13</sparkle:version>
-      <sparkle:shortVersionString>1.3.0</sparkle:shortVersionString>
+      <title>Version 1.3.1</title>
+      <pubDate>Thu, 24 Dec 2026 09:29:17 +0000</pubDate>
+      <sparkle:version>14</sparkle:version>
+      <sparkle:shortVersionString>1.3.1</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[Major compression engine upgrade: up to 1.7× smaller Smart PDFs across scans, CMYK/vector documents, and papers, with lower peak memory and faster large-document writing.]]></description>
-      <enclosure url="https://github.com/Klabautter/pdfdownsize/releases/download/v1.3.0/PDFdownsize-1.3.0.zip" sparkle:edSignature="PRybYouHqSimuoPamovMNagk+L33wcKMKHg4q1ROs3xLa4p2qaU6mKzg1y+ascy28gLVHao9HiOAhARc0marDA==" length="9405328" type="application/octet-stream"></enclosure>
+      <description><![CDATA[Important fix for very large scanned PDFs: black-and-white pages could be altered slightly. Please re-create affected files from the originals.]]></description>
+      <enclosure url="https://github.com/Klabautter/pdfdownsize/releases/download/v1.3.1/PDFdownsize-1.3.1.zip" sparkle:edSignature="BtjD3CPS9etGKzAAuKsnZ9f7IiRtWX2hC9hDZaX2UKU+hqsJU3UlTWKaT1RVAS1fWpU+MJx0ja82lO2+5uWUBA==" length="9403819" type="application/octet-stream"></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: RrhGEBOlpZrwC1JAGNtaBeNu6Hu7ESmFIzQG086m+rBbE3j9rOdnNN4huLk98HMVQtMnKX6dbBztNb42gHlqCw==
-length: 1302
+edSignature: pgCkRd2umWJQj5+YPB1tOp+owMV9fNCdnx7f8jFJmeoSrO3CAPtyioI10DD2AXBrOX6WphyWpLDl6DenSK7/Bg==
+length: 1274
 -->
